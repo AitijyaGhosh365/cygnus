@@ -260,6 +260,12 @@ fn term_color(color: vt100::Color) -> Color {
     }
 }
 
+const SHADOW: Color = Color::Rgb {
+    r: 24,
+    g: 24,
+    b: 34,
+};
+
 fn draw_popup_chrome(
     out: &mut impl Write,
     x: u16,
@@ -267,32 +273,75 @@ fn draw_popup_chrome(
     w: u16,
     h: u16,
     title: &str,
+    cols: u16,
+    rows: u16,
 ) -> Result<()> {
     let inner = w.saturating_sub(2) as usize;
+
+    // Soft shadow: one column on the right, one row along the bottom.
+    for row in 0..h {
+        if x + w < cols {
+            queue!(
+                out,
+                MoveTo(x + w, y + row),
+                SetBackgroundColor(SHADOW),
+                Print(" "),
+                ResetColor
+            )?;
+        }
+    }
+    if y + h < rows {
+        for col in 2..=w {
+            if x + col < cols {
+                queue!(
+                    out,
+                    MoveTo(x + col, y + h),
+                    SetBackgroundColor(SHADOW),
+                    Print(" "),
+                    ResetColor
+                )?;
+            }
+        }
+    }
+
     queue!(
         out,
         MoveTo(x, y),
-        SetForegroundColor(BORDER),
+        SetForegroundColor(PURPLE),
         Print("\u{256d}"),
         Print("\u{2500}".repeat(inner)),
         Print("\u{256e}"),
         ResetColor
     )?;
-    let label: String = title.chars().take(inner.saturating_sub(2)).collect();
+    let hint = " esc / ctrl-] close ";
+    let hint_len = hint.chars().count();
+    let label: String = title
+        .chars()
+        .take(inner.saturating_sub(hint_len + 2))
+        .collect();
     queue!(
         out,
-        MoveTo(x + 1, y),
+        MoveTo(x + 2, y),
         SetForegroundColor(PURPLE),
         SetAttribute(Attribute::Bold),
         Print(format!(" {label} ")),
         SetAttribute(Attribute::Reset),
         ResetColor
     )?;
+    if inner > hint_len {
+        queue!(
+            out,
+            MoveTo(x + 1 + (inner - hint_len) as u16, y),
+            SetForegroundColor(DIM),
+            Print(hint),
+            ResetColor
+        )?;
+    }
     for row in 0..h.saturating_sub(2) {
         queue!(
             out,
             MoveTo(x, y + 1 + row),
-            SetForegroundColor(BORDER),
+            SetForegroundColor(PURPLE),
             Print("\u{2502}"),
             MoveTo(x + w - 1, y + 1 + row),
             Print("\u{2502}"),
@@ -302,7 +351,7 @@ fn draw_popup_chrome(
     queue!(
         out,
         MoveTo(x, y + h - 1),
-        SetForegroundColor(BORDER),
+        SetForegroundColor(PURPLE),
         Print("\u{2570}"),
         Print("\u{2500}".repeat(inner)),
         Print("\u{256f}"),
@@ -439,7 +488,7 @@ fn attach_popup(client: &mut Client, tui: &Tui, session: &SessionInfo) -> Result
         if dirty && last_draw.elapsed() >= Duration::from_millis(15) {
             if full {
                 tui.draw(&mut out, false)?;
-                draw_popup_chrome(&mut out, x, y, w, h, &session.name)?;
+                draw_popup_chrome(&mut out, x, y, w, h, &session.name, cols, rows)?;
                 full = false;
             }
             draw_popup_cells(&mut out, parser.screen(), x, y, w, h)?;
@@ -488,6 +537,11 @@ fn attach_popup(client: &mut Client, tui: &Tui, session: &SessionInfo) -> Result
             }
             let mut data = Vec::with_capacity(n);
             let mut detach = false;
+            // A lone Escape closes the popup. Full-screen programs (vim, less)
+            // live on the alternate screen and still need their Escape key.
+            if n == 1 && buf[0] == 0x1b && !parser.screen().alternate_screen() {
+                detach = true;
+            }
             for &byte in &buf[..n] {
                 if byte == DETACH {
                     detach = true;
@@ -762,7 +816,14 @@ impl Tui {
             ResetColor,
             MoveTo(width.saturating_sub(18) as u16, 0),
             SetForegroundColor(DIM),
-            Print(clip(&format!("{} sessions", self.sessions.len()), 18)),
+            Print(clip(
+                &format!(
+                    "{} session{}",
+                    self.sessions.len(),
+                    if self.sessions.len() == 1 { "" } else { "s" }
+                ),
+                18,
+            )),
             ResetColor
         )?;
         queue!(
@@ -857,7 +918,7 @@ impl Tui {
             MoveTo(1, hint_y),
             SetForegroundColor(DIM),
             Print(clip(
-                "↑↓ move  ·  ↵ attach  ·  a new  ·  r rename  ·  x kill  ·  q quit",
+                "↑↓ move  ·  ↵ open  ·  a new  ·  r rename  ·  x kill  ·  q quit",
                 width.saturating_sub(2)
             )),
             ResetColor

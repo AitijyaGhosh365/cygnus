@@ -6,7 +6,7 @@ reattach to — with no tmux, no prefix keys, and no 500 ms Escape delay.
 Sessions live in a tiny background daemon (spawned automatically) that owns
 their ptys **and their terminal screen state**. The `berth` client shows a live
 preview of each session; `↵` opens it in a floating popup over the list,
-`Ctrl-]` closes the popup instantly and leaves the shell running. Reopening
+`Esc` or `Ctrl-]` closes the popup instantly and leaves the shell running. Reopening
 replays the screen, so you never land on a blank terminal. `berth attach <name>`
 gives the same session as a full-screen terminal.
 
@@ -53,12 +53,13 @@ reboot) ends them.
 | list | `r` | rename |
 | list | `x` | kill |
 | list | `q` | quit (sessions keep running) |
-| popup | `Ctrl-]` | close (instant; the session keeps running) |
+| popup | `Esc` / `Ctrl-]` | close (instant; the session keeps running) |
+| popup (vim, less) | `Ctrl-]` | close; `Esc` goes to the program |
 
-`Esc` is deliberately **not** the detach key: full-screen programs (vim, less,
-fzf) need it. `Ctrl-]` is a single byte, so detaching is immediate — unlike
-tmux, which waits for a bare Escape to decide whether it's the start of a key
-sequence.
+`Esc` closes the popup while the session is on its normal screen. Full-screen
+programs (vim, less, fzf) switch to the alternate screen, so there `Esc` is
+passed through to the program and `Ctrl-]` remains the way out. Both are single
+bytes — no tmux-style Escape timeout.
 
 ## How it works
 
