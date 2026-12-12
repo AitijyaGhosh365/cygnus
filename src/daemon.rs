@@ -1,0 +1,281 @@
+use crate::proto::*;
+use anyhow::{Context, Result};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::collections::HashMap;
+use std::io::{BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+pub struct Session {
+    pub id: u64,
+    pub name: Mutex<String>,
+    pub alive: Arc<AtomicBool>,
+    pub created: u64,
+    pub master: Mutex<Box<dyn MasterPty + Send>>,
+    pub writer: Mutex<Box<dyn Write + Send>>,
+    pub out: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    pub child: Mutex<Box<dyn Child + Send + Sync>>,
+}
+
+pub struct Shared {
+    pub sessions: Mutex<HashMap<u64, Arc<Session>>>,
+    pub next_id: AtomicU64,
+}
+
+fn pty_size(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn create_session(
+    shared: &Arc<Shared>,
+    name: &str,
+    cwd: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<u64> {
+    let pair = native_pty_system().openpty(pty_size(cols, rows))?;
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let mut cmd = CommandBuilder::new(shell);
+    cmd.env("TERM", "xterm-256color");
+    if !cwd.is_empty() {
+        cmd.cwd(cwd);
+    }
+    let child = pair.slave.spawn_command(cmd)?;
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader()?;
+    let writer = pair.master.take_writer()?;
+
+    let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+    let out: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+    let alive = Arc::new(AtomicBool::new(true));
+
+    let session = Arc::new(Session {
+        id,
+        name: Mutex::new(name.to_string()),
+        alive: alive.clone(),
+        created: now_secs(),
+        master: Mutex::new(pair.master),
+        writer: Mutex::new(writer),
+        out: out.clone(),
+        child: Mutex::new(child),
+    });
+
+    // Always drain the pty, even when nobody is attached: otherwise a chatty
+    // shell would block once the pty buffer fills.
+    let out_pump = out.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let sender = out_pump.lock().unwrap().clone();
+                    if let Some(tx) = sender {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            *out_pump.lock().unwrap() = None;
+                        }
+                    }
+                }
+            }
+        }
+        alive.store(false, Ordering::SeqCst);
+    });
+
+    shared.sessions.lock().unwrap().insert(id, session);
+    Ok(id)
+}
+
+fn list(shared: &Arc<Shared>) -> Vec<SessionInfo> {
+    let mut infos: Vec<SessionInfo> = shared
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .map(|s| SessionInfo {
+            id: s.id,
+            name: s.name.lock().unwrap().clone(),
+            alive: s.alive.load(Ordering::SeqCst),
+            created: s.created,
+        })
+        .collect();
+    infos.sort_by_key(|s| s.id);
+    infos
+}
+
+fn kill(shared: &Arc<Shared>, id: u64) {
+    let removed = shared.sessions.lock().unwrap().remove(&id);
+    if let Some(session) = removed {
+        let _ = session.child.lock().unwrap().kill();
+        session.alive.store(false, Ordering::SeqCst);
+        *session.out.lock().unwrap() = None;
+    }
+}
+
+fn find(shared: &Arc<Shared>, id: u64) -> Option<Arc<Session>> {
+    shared.sessions.lock().unwrap().get(&id).cloned()
+}
+
+fn attach(
+    stream: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    session: Arc<Session>,
+    cols: u16,
+    rows: u16,
+) {
+    let _ = session.master.lock().unwrap().resize(pty_size(cols, rows));
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    *session.out.lock().unwrap() = Some(tx);
+    if write_json(stream, &Resp::Ok).is_err() {
+        *session.out.lock().unwrap() = None;
+        return;
+    }
+
+    let mut socket = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let writer = std::thread::spawn(move || {
+        while let Ok(data) = rx.recv() {
+            if write_frame(&mut socket, TAG_DATA, &data).is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        match read_frame(reader) {
+            Ok((TAG_DATA, payload)) => {
+                let mut w = session.writer.lock().unwrap();
+                if w.write_all(&payload).is_err() {
+                    break;
+                }
+                let _ = w.flush();
+            }
+            Ok((TAG_JSON, payload)) => {
+                if let Ok(req) = serde_json::from_slice::<Req>(&payload) {
+                    match req {
+                        Req::Resize { cols, rows } => {
+                            let _ = session.master.lock().unwrap().resize(pty_size(cols, rows));
+                        }
+                        Req::Detach => break,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if !session.alive.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+
+    *session.out.lock().unwrap() = None;
+    let _ = writer.join();
+}
+
+fn handle(mut stream: UnixStream, shared: Arc<Shared>) {
+    let clone = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(clone);
+
+    loop {
+        let (tag, payload) = match read_frame(&mut reader) {
+            Ok(frame) => frame,
+            Err(_) => return,
+        };
+        if tag != TAG_JSON {
+            continue;
+        }
+        let req: Req = match serde_json::from_slice(&payload) {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = write_json(&mut stream, &Resp::Error("bad request".into()));
+                continue;
+            }
+        };
+        match req {
+            Req::List => {
+                let _ = write_json(&mut stream, &Resp::Sessions(list(&shared)));
+            }
+            Req::New {
+                name,
+                cwd,
+                cols,
+                rows,
+            } => match create_session(&shared, &name, &cwd, cols, rows) {
+                Ok(id) => {
+                    let _ = write_json(&mut stream, &Resp::Id(id));
+                }
+                Err(err) => {
+                    let _ = write_json(&mut stream, &Resp::Error(format!("{err:#}")));
+                }
+            },
+            Req::Kill { id } => {
+                kill(&shared, id);
+                let _ = write_json(&mut stream, &Resp::Ok);
+            }
+            Req::Rename { id, name } => {
+                if let Some(session) = find(&shared, id) {
+                    *session.name.lock().unwrap() = name;
+                }
+                let _ = write_json(&mut stream, &Resp::Ok);
+            }
+            Req::Shutdown => {
+                let sessions: Vec<Arc<Session>> =
+                    shared.sessions.lock().unwrap().values().cloned().collect();
+                for session in sessions {
+                    let _ = session.child.lock().unwrap().kill();
+                }
+                let _ = std::fs::remove_file(socket_path());
+                std::process::exit(0);
+            }
+            Req::Attach { id, cols, rows } => match find(&shared, id) {
+                Some(session) => {
+                    attach(&mut stream, &mut reader, session, cols, rows);
+                    return;
+                }
+                None => {
+                    let _ = write_json(&mut stream, &Resp::Error("no such session".into()));
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+pub fn run() -> Result<()> {
+    let path = socket_path();
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let shared = Arc::new(Shared {
+        sessions: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+    });
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let shared = shared.clone();
+                std::thread::spawn(move || handle(stream, shared));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
