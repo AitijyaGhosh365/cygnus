@@ -11,12 +11,20 @@ replays the screen, so you never land on a blank terminal. `berth attach <name>`
 gives the same session as a full-screen terminal.
 
 ```
-  berth  session dock                                         2 sessions
-──────────────────────────────────────────────────────────────────────────
-▶  1  api                       ● alive    12m
-   2  logs                      ● exited   3s
+                    █▀▀▄ █▀▀▀ █▀▀▄ ▀▀█▀▀ █   █
+                    █▄▄▀ █▄▄▄ █▄▀▄   █   █▄▄▄█
+                 ☽ persistent terminal sessions ☾
 
- ↑↓ move  ·  ↵ attach  ·  a new  ·  r rename  ·  x kill  ·  q quit
+        ↑↓ nav · ↵ open · a new · r rename · x kill · q quit
+ ╭─ SESSIONS ──────────────────────╮  ╭─ api ──────────── ● alive ─╮
+ │ ▶ 1 ● api                   12m │  │ cwd   ~/Projects/api      │
+ │   2 ● logs                   3s │  │ cmd   /usr/bin/fish       │
+ │                                 │  ╰───────────────────────────╯
+ │                                 │  ╭─ ▍ preview        5 lines ─╮
+ │                                 │  │ ~/Projects/api master*    │
+ │                                 │  │ ❯                         │
+ ╰─────────────────────────────────╯  ╰───────────────────────────╯
+ 2 sessions · 2 alive
 ```
 
 ## Build

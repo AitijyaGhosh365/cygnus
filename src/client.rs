@@ -26,21 +26,42 @@ const BORDER: Color = Color::Rgb {
     g: 58,
     b: 237,
 };
-const TEAL: Color = Color::Rgb {
-    r: 45,
-    g: 212,
-    b: 191,
-};
 const RED: Color = Color::Rgb {
     r: 239,
     g: 68,
     b: 68,
 };
 const DIM: Color = Color::Rgb {
-    r: 110,
-    g: 110,
-    b: 122,
+    r: 107,
+    g: 114,
+    b: 128,
 };
+const MUTED: Color = Color::Rgb {
+    r: 75,
+    g: 85,
+    b: 99,
+};
+const ACTIVE: Color = Color::Rgb {
+    r: 243,
+    g: 232,
+    b: 255,
+};
+const ALIVE: Color = Color::Rgb {
+    r: 16,
+    g: 185,
+    b: 129,
+};
+const YELLOW: Color = Color::Rgb {
+    r: 219,
+    g: 226,
+    b: 115,
+};
+const MARK_RGB: [(u8, u8, u8); 4] = [
+    (192, 132, 252),
+    (129, 140, 248),
+    (56, 189, 248),
+    (45, 212, 191),
+];
 
 const DETACH: u8 = 0x1d; // Ctrl-]
 
@@ -579,60 +600,72 @@ fn clip(text: &str, width: usize) -> String {
     out
 }
 
-fn pad(text: &str, width: usize) -> String {
-    let clipped = clip(text, width);
-    format!("{clipped:<width$}")
+fn mark_color(index: usize) -> Color {
+    let (r, g, b) = MARK_RGB[index % MARK_RGB.len()];
+    Color::Rgb { r, g, b }
 }
 
-fn draw_preview(
-    out: &mut impl Write,
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    session: &SessionInfo,
-) -> Result<()> {
-    if w < 10 || h < 4 {
+fn gradient(t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let scaled = t * (MARK_RGB.len() - 1) as f32;
+    let i = (scaled.floor() as usize).min(MARK_RGB.len() - 2);
+    let f = scaled - i as f32;
+    let (ar, ag, ab) = MARK_RGB[i];
+    let (br, bg, bb) = MARK_RGB[i + 1];
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f).round() as u8;
+    Color::Rgb {
+        r: mix(ar, br),
+        g: mix(ag, bg),
+        b: mix(ab, bb),
+    }
+}
+
+fn print_gradient(out: &mut impl Write, text: &str, bold: bool) -> Result<()> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if bold {
+        queue!(out, SetAttribute(Attribute::Bold))?;
+    }
+    for (i, ch) in chars.iter().enumerate() {
+        if *ch == ' ' {
+            queue!(out, Print(" "))?;
+            continue;
+        }
+        let t = if n <= 1 {
+            0.0
+        } else {
+            i as f32 / (n - 1) as f32
+        };
+        queue!(out, SetForegroundColor(gradient(t)), Print(*ch), ResetColor)?;
+    }
+    if bold {
+        queue!(out, SetAttribute(Attribute::Reset))?;
+    }
+    Ok(())
+}
+
+fn draw_card(out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+    if w < 4 || h < 3 {
         return Ok(());
     }
-    let inner = w.saturating_sub(2) as usize;
+    let inner = (w - 2) as usize;
     queue!(
         out,
         MoveTo(x, y),
         SetForegroundColor(BORDER),
-        Print(format!("╭{}╮", "─".repeat(inner))),
+        Print("\u{256d}"),
+        Print("\u{2500}".repeat(inner)),
+        Print("\u{256e}"),
         ResetColor
     )?;
-    queue!(
-        out,
-        MoveTo(x + 2, y),
-        SetAttribute(Attribute::Bold),
-        SetForegroundColor(PURPLE),
-        Print(clip(&session.name, inner.saturating_sub(4))),
-        ResetColor
-    )?;
-
-    let mut lines = session.preview.clone();
-    if lines.is_empty() {
-        lines.push("(no output yet)".to_string());
-    }
-    let body = h.saturating_sub(2) as usize;
-    let start = lines.len().saturating_sub(body);
-    for (i, line) in lines[start..].iter().enumerate() {
-        let row = y + 1 + i as u16;
+    for row in 1..h - 1 {
         queue!(
             out,
-            MoveTo(x, row),
+            MoveTo(x, y + row),
             SetForegroundColor(BORDER),
-            Print("│"),
-            ResetColor,
-            MoveTo(x + 2, row),
-            SetForegroundColor(DIM),
-            Print(clip(line, inner.saturating_sub(2))),
-            ResetColor,
-            MoveTo(x + w - 1, row),
-            SetForegroundColor(BORDER),
-            Print("│"),
+            Print("\u{2502}"),
+            MoveTo(x + w - 1, y + row),
+            Print("\u{2502}"),
             ResetColor
         )?;
     }
@@ -640,19 +673,74 @@ fn draw_preview(
         out,
         MoveTo(x, y + h - 1),
         SetForegroundColor(BORDER),
-        Print(format!("╰{}╯", "─".repeat(inner))),
+        Print("\u{2570}"),
+        Print("\u{2500}".repeat(inner)),
+        Print("\u{256f}"),
         ResetColor
     )?;
     Ok(())
+}
+
+const HELP_FULL: &str = "↑↓ nav · ↵ open · a new · r rename · x kill · q quit";
+const HELP_SHORT: &str = "↑↓ · ↵ · a · r · x · q";
+const TAGLINE: &str = "persistent terminal sessions";
+
+fn draw_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str) -> Result<()> {
+    let mut used = 0usize;
+    let mut first = true;
+    queue!(out, MoveTo(x, y))?;
+    for (i, part) in text.split(" · ").enumerate() {
+        if used >= width {
+            break;
+        }
+        if !first {
+            if used + 3 > width {
+                break;
+            }
+            queue!(out, SetForegroundColor(MUTED), Print(" · "), ResetColor)?;
+            used += 3;
+        }
+        first = false;
+        let color = mark_color(i);
+        let (key, rest) = match part.find(' ') {
+            Some(split) => (&part[..split], &part[split..]),
+            None => (part, ""),
+        };
+        let key = clip(key, width - used);
+        used += key.chars().count();
+        queue!(
+            out,
+            SetForegroundColor(color),
+            SetAttribute(Attribute::Bold),
+            Print(key),
+            SetAttribute(Attribute::Reset),
+            ResetColor
+        )?;
+        if used < width && !rest.is_empty() {
+            let rest = clip(rest, width - used);
+            used += rest.chars().count();
+            queue!(out, SetForegroundColor(color), Print(rest), ResetColor)?;
+        }
+    }
+    Ok(())
+}
+
+fn short_cwd(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if !home.is_empty() && path.starts_with(&home) {
+        format!("~{}", &path[home.len()..])
+    } else {
+        path.to_string()
+    }
 }
 
 struct Tui {
     client: Client,
     sessions: Vec<SessionInfo>,
     selected: usize,
+    status: String,
     rename: Option<String>,
     rename_fresh: bool,
-    status: String,
 }
 
 enum Flow {
@@ -793,165 +881,469 @@ impl Tui {
 
     fn draw(&self, out: &mut impl Write, preview: bool) -> Result<()> {
         let (cols, rows) = terminal::size()?;
-        let width = cols as usize;
-        let height = rows as usize;
-        let show_preview = width >= 74;
-        let list_w = if show_preview {
-            (width * 55 / 100).max(40).min(width.saturating_sub(20))
-        } else {
-            width
-        };
-        let name_w = list_w.saturating_sub(26).clamp(10, 26);
-
+        let width = (cols as usize).max(8);
+        let height = (rows as usize).max(4);
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+
+        let pad = 1usize;
+        let inner_w = width.saturating_sub(pad * 2);
+        let inner_h = height.saturating_sub(pad * 2);
+        let x0 = pad as u16;
+        let y0 = pad as u16;
+
+        let big_banner = height >= 21 && inner_w >= 32;
+        let banner_rows = if big_banner {
+            4
+        } else if inner_h >= 8 {
+            2
+        } else {
+            0
+        };
+        let show_help = inner_h >= 12;
+        let show_status = inner_h >= 14;
+        let status_rows = usize::from(show_status);
+
+        let mut y = y0 as usize;
+        if banner_rows > 0 {
+            if big_banner {
+                self.draw_wordmark(out, x0, y as u16, inner_w)?;
+                self.draw_tagline(out, x0, (y + 2) as u16, inner_w)?;
+            } else {
+                self.draw_compact_banner(out, x0, y as u16, inner_w)?;
+            }
+            y += banner_rows;
+        }
+        if show_help {
+            let help = if HELP_FULL.chars().count() <= inner_w {
+                HELP_FULL
+            } else {
+                HELP_SHORT
+            };
+            let sx = x0 + ((inner_w.saturating_sub(help.chars().count())) / 2) as u16;
+            draw_hints(out, sx, y as u16, inner_w, help)?;
+            y += 1;
+        }
+
+        let panes_h = inner_h
+            .saturating_sub(y.saturating_sub(y0 as usize))
+            .saturating_sub(status_rows)
+            .max(3);
+        let show_side = preview && inner_w >= 64;
+        let gap = if show_side { 2 } else { 0 };
+        let left_w = if show_side {
+            (inner_w.saturating_sub(gap) * 52 / 100)
+                .max(30)
+                .min(inner_w)
+        } else {
+            inner_w
+        };
+        let right_w = inner_w.saturating_sub(gap + left_w);
+
+        self.draw_list_card(out, x0, y as u16, left_w as u16, panes_h as u16)?;
+
+        if show_side && right_w >= 24 {
+            let rx = x0 + (left_w + gap) as u16;
+            let card_h = if panes_h >= 13 { 7 } else { 0 };
+            if card_h > 0 {
+                self.draw_info_card(out, rx, y as u16, right_w as u16, card_h as u16)?;
+            }
+            let preview_y = y + card_h + usize::from(card_h > 0);
+            let preview_h = panes_h
+                .saturating_sub(card_h + usize::from(card_h > 0))
+                .max(3);
+            self.draw_preview_card(out, rx, preview_y as u16, right_w as u16, preview_h as u16)?;
+        }
+
+        if show_status {
+            let status_y = (y0 as usize + inner_h).saturating_sub(1) as u16;
+            self.draw_status(out, x0, status_y, inner_w)?;
+        }
+
+        out.flush()?;
+        Ok(())
+    }
+
+    fn draw_wordmark(&self, out: &mut impl Write, x: u16, y: u16, width: usize) -> Result<()> {
+        const MARK: [&str; 2] = ["█▀▀▄ █▀▀▀ █▀▀▄ ▀▀█▀▀ █   █", "█▄▄▀ █▄▄▄ █▄▀▄   █   █▄▄▄█"];
+        let w = MARK[0].chars().count();
+        let sx = x + ((width.saturating_sub(w)) / 2) as u16;
+        for (row, line) in MARK.iter().enumerate() {
+            for (i, ch) in line.chars().enumerate() {
+                if ch == ' ' {
+                    continue;
+                }
+                let t = if w <= 1 {
+                    0.0
+                } else {
+                    i as f32 / (w - 1) as f32 + row as f32 * 0.06
+                };
+                queue!(
+                    out,
+                    MoveTo(sx + i as u16, y + row as u16),
+                    SetForegroundColor(gradient(t)),
+                    Print(ch),
+                    ResetColor
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_tagline(&self, out: &mut impl Write, x: u16, y: u16, width: usize) -> Result<()> {
+        let total = 2 + TAGLINE.chars().count() + 2;
+        let sx = x + ((width.saturating_sub(total)) / 2) as u16;
         queue!(
             out,
-            MoveTo(2, 0),
-            SetAttribute(Attribute::Bold),
-            SetForegroundColor(PURPLE),
-            Print("berth"),
-            ResetColor,
-            SetForegroundColor(DIM),
-            Print("  session dock"),
-            ResetColor,
-            MoveTo(width.saturating_sub(18) as u16, 0),
-            SetForegroundColor(DIM),
-            Print(clip(
-                &format!(
-                    "{} session{}",
-                    self.sessions.len(),
-                    if self.sessions.len() == 1 { "" } else { "s" }
-                ),
-                18,
-            )),
+            MoveTo(sx, y),
+            SetForegroundColor(YELLOW),
+            Print("☽ "),
             ResetColor
         )?;
+        print_gradient(out, TAGLINE, false)?;
+        queue!(out, SetForegroundColor(YELLOW), Print(" ☾"), ResetColor)?;
+        Ok(())
+    }
+
+    fn draw_compact_banner(
+        &self,
+        out: &mut impl Write,
+        x: u16,
+        y: u16,
+        width: usize,
+    ) -> Result<()> {
+        let show_tag = width >= 40;
+        let total = 2
+            + 5
+            + 2
+            + if show_tag {
+                2 + TAGLINE.chars().count()
+            } else {
+                0
+            };
+        let sx = x + ((width.saturating_sub(total)) / 2) as u16;
         queue!(
             out,
-            MoveTo(0, 2),
-            SetForegroundColor(BORDER),
-            Print("─".repeat(width)),
+            MoveTo(sx, y),
+            SetForegroundColor(YELLOW),
+            Print("☽ "),
+            ResetColor
+        )?;
+        print_gradient(out, "berth", false)?;
+        queue!(out, SetForegroundColor(YELLOW), Print(" ☾"), ResetColor)?;
+        if show_tag {
+            queue!(out, Print("  "))?;
+            print_gradient(out, TAGLINE, false)?;
+        }
+        Ok(())
+    }
+
+    fn draw_list_card(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        draw_card(out, x, y, w, h)?;
+        let cw = (w - 4) as usize;
+        if cw == 0 {
+            return Ok(());
+        }
+        let cx = x + 2;
+        queue!(out, MoveTo(cx, y + 1))?;
+        print_gradient(out, "SESSIONS", true)?;
+        let count = self.sessions.len().to_string();
+        queue!(
+            out,
+            MoveTo(cx + (cw.saturating_sub(count.len())) as u16, y + 1),
+            SetForegroundColor(mark_color(3)),
+            Print(&count),
             ResetColor
         )?;
 
         if self.sessions.is_empty() {
             queue!(
                 out,
-                MoveTo(2, 4),
+                MoveTo(cx, y + 2),
                 SetForegroundColor(DIM),
-                Print("no sessions — press a to open one"),
+                Print(clip("no sessions — press a to open one", cw)),
                 ResetColor
             )?;
+            return Ok(());
         }
 
-        let visible = height.saturating_sub(5);
-        let start = if self.selected >= visible {
-            self.selected + 1 - visible
-        } else {
+        let body = (h - 3) as usize;
+        let count = self.sessions.len();
+        let scrolling = count > body;
+        let cap = body.saturating_sub(usize::from(scrolling) * 2).max(1);
+        let half = cap / 2;
+        let start = if count <= cap {
             0
+        } else if self.selected <= half {
+            0
+        } else if self.selected + (cap - half) >= count {
+            count - cap
+        } else {
+            self.selected - half
         };
-        for (row, session) in self.sessions.iter().enumerate().skip(start).take(visible) {
-            let active = row == self.selected;
-            let y = 3 + (row - start) as u16;
-            let age = age(session.created);
-            let (dot, label) = if session.alive {
-                (TEAL, "alive")
-            } else {
-                (RED, "exited")
-            };
-            queue!(out, MoveTo(0, y))?;
-            if active {
-                queue!(
-                    out,
-                    SetForegroundColor(PURPLE),
-                    SetAttribute(Attribute::Bold),
-                    Print("▶ "),
-                    ResetColor
-                )?;
-            } else {
-                queue!(out, Print("  "))?;
-            }
+        let start = start.min(count.saturating_sub(cap));
+        let end = (start + cap).min(count);
+        let above = start;
+        let below = count - end;
+
+        let mut row_y = y + 2;
+        if above > 0 {
             queue!(
                 out,
-                SetForegroundColor(DIM),
-                Print(format!("{:>2}  ", row + 1)),
+                MoveTo(cx, row_y),
+                SetForegroundColor(MUTED),
+                Print(clip(&format!("  ↑ {above} above"), cw)),
                 ResetColor
             )?;
-            if active {
-                queue!(
-                    out,
-                    SetAttribute(Attribute::Bold),
-                    SetForegroundColor(Color::White),
-                    Print(pad(&session.name, name_w)),
-                    ResetColor
-                )?;
-            } else {
-                queue!(
-                    out,
-                    SetForegroundColor(Color::Grey),
-                    Print(pad(&session.name, name_w)),
-                    ResetColor
-                )?;
-            }
+            row_y += 1;
+        }
+        let index_w = count.to_string().len();
+        for idx in start..end {
+            self.draw_session_row(out, cx, row_y, cw, index_w, idx)?;
+            row_y += 1;
+        }
+        if below > 0 {
             queue!(
                 out,
-                SetForegroundColor(dot),
-                Print("● "),
-                ResetColor,
-                SetForegroundColor(DIM),
-                Print(format!("{label:<8} {age}")),
+                MoveTo(cx, row_y),
+                SetForegroundColor(MUTED),
+                Print(clip(&format!("  ↓ {below} below"), cw)),
                 ResetColor
             )?;
         }
+        Ok(())
+    }
 
-        if preview && show_preview {
-            if let Some(session) = self.sessions.get(self.selected) {
-                let box_w = width.saturating_sub(list_w + 3) as u16;
-                let box_h = (height.saturating_sub(6)).min(9).max(4) as u16;
-                draw_preview(out, list_w as u16 + 2, 3, box_w, box_h, session)?;
-            }
-        }
+    fn draw_session_row(
+        &self,
+        out: &mut impl Write,
+        cx: u16,
+        y: u16,
+        cw: usize,
+        index_w: usize,
+        idx: usize,
+    ) -> Result<()> {
+        let session = &self.sessions[idx];
+        let active = idx == self.selected;
+        let age_text = age(session.created);
+        let age_w = age_text.chars().count();
+        let name_w = cw.saturating_sub(2 + index_w + 1 + 2 + age_w + 1).max(4);
 
-        let hint_y = height.saturating_sub(2) as u16;
         queue!(
             out,
-            MoveTo(1, hint_y),
+            MoveTo(cx, y),
+            SetForegroundColor(if active { PURPLE } else { MUTED }),
+            Print(if active { "▶ " } else { "  " }),
+            ResetColor,
+            MoveTo(cx + 2, y),
             SetForegroundColor(DIM),
-            Print(clip(
-                "↑↓ move  ·  ↵ open  ·  a new  ·  r rename  ·  x kill  ·  q quit",
-                width.saturating_sub(2)
-            )),
+            Print(format!("{:>width$} ", idx + 1, width = index_w)),
+            ResetColor
+        )?;
+        let dot_x = cx + (2 + index_w + 1) as u16;
+        queue!(
+            out,
+            MoveTo(dot_x, y),
+            SetForegroundColor(if session.alive { ALIVE } else { RED }),
+            Print("● "),
             ResetColor
         )?;
 
-        let line_y = height.saturating_sub(1) as u16;
-        queue!(out, MoveTo(1, line_y))?;
-        if let Some(buffer) = &self.rename {
+        let name_x = dot_x + 2;
+        if active && self.rename.is_some() {
+            let buffer = self.rename.clone().unwrap_or_default();
             queue!(
                 out,
-                SetForegroundColor(PURPLE),
-                Print("rename: "),
-                ResetColor,
-                Print(clip(buffer, width.saturating_sub(10))),
-                Print("▌")
-            )?;
-        } else if !self.status.is_empty() {
-            queue!(
-                out,
-                SetForegroundColor(DIM),
-                Print(clip(&self.status, width.saturating_sub(2))),
+                MoveTo(name_x, y),
+                SetForegroundColor(ACTIVE),
+                SetAttribute(Attribute::Bold),
+                Print(clip(&format!("{buffer}▌"), name_w)),
+                SetAttribute(Attribute::Reset),
                 ResetColor
             )?;
+        } else if active {
+            queue!(out, MoveTo(name_x, y))?;
+            print_gradient(out, &clip(&session.name, name_w), true)?;
         } else {
             queue!(
                 out,
-                SetForegroundColor(DIM),
-                Print("Ctrl-] detaches from a session"),
+                MoveTo(name_x, y),
+                SetForegroundColor(mark_color(idx)),
+                Print(clip(&session.name, name_w)),
                 ResetColor
             )?;
         }
 
-        out.flush()?;
+        let age_x = cx + (cw.saturating_sub(age_w)) as u16;
+        queue!(
+            out,
+            MoveTo(age_x, y),
+            SetForegroundColor(MUTED),
+            Print(&age_text),
+            ResetColor
+        )?;
+        Ok(())
+    }
+
+    fn draw_info_card(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        draw_card(out, x, y, w, h)?;
+        let Some(session) = self.sessions.get(self.selected) else {
+            return Ok(());
+        };
+        let cw = (w - 4) as usize;
+        if cw == 0 {
+            return Ok(());
+        }
+        let cx = x + 2;
+        let status = if session.alive {
+            "● alive"
+        } else {
+            "● exited"
+        };
+        let name_w = cw.saturating_sub(status.chars().count() + 2).max(4);
+        queue!(
+            out,
+            MoveTo(cx, y + 1),
+            SetForegroundColor(ACTIVE),
+            SetAttribute(Attribute::Bold),
+            Print(clip(&session.name, name_w)),
+            SetAttribute(Attribute::Reset),
+            ResetColor
+        )?;
+        queue!(
+            out,
+            MoveTo(
+                cx + (cw.saturating_sub(status.chars().count())) as u16,
+                y + 1
+            ),
+            SetForegroundColor(if session.alive { ALIVE } else { RED }),
+            Print(status),
+            ResetColor
+        )?;
+
+        let fields: [(&str, String); 3] = [
+            ("cwd", short_cwd(&session.cwd)),
+            ("cmd", session.cmd.clone()),
+            ("since", format!("{} ago", age(session.created))),
+        ];
+        for (i, (label, value)) in fields.iter().enumerate() {
+            let fy = y + 3 + i as u16;
+            queue!(
+                out,
+                MoveTo(cx, fy),
+                SetForegroundColor(DIM),
+                Print(format!("{label:<6}")),
+                ResetColor,
+                SetForegroundColor(if i == 2 { MUTED } else { Color::Reset }),
+                Print(clip(value, cw.saturating_sub(6))),
+                ResetColor
+            )?;
+        }
+        Ok(())
+    }
+
+    fn draw_preview_card(
+        &self,
+        out: &mut impl Write,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) -> Result<()> {
+        draw_card(out, x, y, w, h)?;
+        let cw = (w - 4) as usize;
+        if cw == 0 {
+            return Ok(());
+        }
+        let cx = x + 2;
+        queue!(
+            out,
+            MoveTo(cx, y + 1),
+            SetForegroundColor(DIM),
+            SetAttribute(Attribute::Bold),
+            Print("▍ preview"),
+            SetAttribute(Attribute::Reset),
+            ResetColor
+        )?;
+        let Some(session) = self.sessions.get(self.selected) else {
+            return Ok(());
+        };
+        let body = (h - 3) as usize;
+        let lines = &session.preview;
+        let shown = lines.len().min(body);
+        let start = lines.len().saturating_sub(shown);
+        let label = if lines.is_empty() {
+            String::new()
+        } else if lines.len() <= body {
+            format!("{} lines", lines.len())
+        } else {
+            format!("{}–{}", start + 1, lines.len())
+        };
+        if !label.is_empty() {
+            queue!(
+                out,
+                MoveTo(
+                    cx + (cw.saturating_sub(label.chars().count())) as u16,
+                    y + 1
+                ),
+                SetForegroundColor(MUTED),
+                Print(label),
+                ResetColor
+            )?;
+        }
+        if lines.is_empty() {
+            let message = if session.alive {
+                "no output yet"
+            } else {
+                "session ended"
+            };
+            queue!(out, MoveTo(cx, y + 2))?;
+            print_gradient(out, message, false)?;
+            return Ok(());
+        }
+        for (i, line) in lines[start..].iter().enumerate() {
+            let text = if line.is_empty() { " " } else { line.as_str() };
+            queue!(
+                out,
+                MoveTo(cx, y + 2 + i as u16),
+                Print(clip(text, cw)),
+                ResetColor
+            )?;
+        }
+        Ok(())
+    }
+
+    fn draw_status(&self, out: &mut impl Write, x: u16, y: u16, width: usize) -> Result<()> {
+        let total = self.sessions.len();
+        let alive = self.sessions.iter().filter(|s| s.alive).count();
+        let summary = format!(
+            "{total} session{} · {alive} alive",
+            if total == 1 { "" } else { "s" }
+        );
+        queue!(
+            out,
+            MoveTo(
+                x + (width.saturating_sub(summary.chars().count())) as u16,
+                y
+            ),
+            SetForegroundColor(MUTED),
+            Print(&summary),
+            ResetColor
+        )?;
+        let left = if self.rename.is_some() {
+            "rename · ↵ save · esc cancel".to_string()
+        } else {
+            self.status.clone()
+        };
+        if !left.is_empty() {
+            let room = width.saturating_sub(summary.chars().count() + 2);
+            queue!(
+                out,
+                MoveTo(x, y),
+                SetForegroundColor(DIM),
+                Print(clip(&left, room)),
+                ResetColor
+            )?;
+        }
         Ok(())
     }
 }

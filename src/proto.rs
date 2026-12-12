@@ -11,6 +11,8 @@ pub struct SessionInfo {
     pub name: String,
     pub alive: bool,
     pub created: u64,
+    pub cwd: String,
+    pub cmd: String,
     pub preview: Vec<String>,
 }
 

@@ -13,6 +13,8 @@ pub struct Session {
     pub name: Mutex<String>,
     pub alive: Arc<AtomicBool>,
     pub created: u64,
+    pub cwd: String,
+    pub cmd: String,
     pub master: Mutex<Box<dyn MasterPty + Send>>,
     pub writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pub out: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
@@ -80,7 +82,7 @@ fn create_session(
 ) -> Result<u64> {
     let pair = native_pty_system().openpty(pty_size(cols, rows))?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let mut cmd = CommandBuilder::new(shell);
+    let mut cmd = CommandBuilder::new(shell.clone());
     cmd.env("TERM", "xterm-256color");
     if !cwd.is_empty() {
         cmd.cwd(cwd);
@@ -100,6 +102,8 @@ fn create_session(
         name: Mutex::new(name.to_string()),
         alive: alive.clone(),
         created: now_secs(),
+        cwd: cwd.to_string(),
+        cmd: shell.clone(),
         master: Mutex::new(pair.master),
         writer: writer.clone(),
         out: out.clone(),
@@ -162,6 +166,8 @@ fn list(shared: &Arc<Shared>) -> Vec<SessionInfo> {
             name: s.name.lock().unwrap().clone(),
             alive: s.alive.load(Ordering::SeqCst),
             created: s.created,
+            cwd: s.cwd.clone(),
+            cmd: s.cmd.clone(),
             preview: preview(&s.screen),
         })
         .collect();
