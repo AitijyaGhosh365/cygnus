@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
+use std::num::NonZeroU16;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -15,12 +16,50 @@ pub struct Session {
     pub master: Mutex<Box<dyn MasterPty + Send>>,
     pub writer: Mutex<Box<dyn Write + Send>>,
     pub out: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    pub screen: Arc<Mutex<vt100::Parser>>,
     pub child: Mutex<Box<dyn Child + Send + Sync>>,
 }
 
 pub struct Shared {
     pub sessions: Mutex<HashMap<u64, Arc<Session>>>,
     pub next_id: AtomicU64,
+}
+
+fn nz(value: u16) -> NonZeroU16 {
+    NonZeroU16::new(value.max(1)).unwrap_or(NonZeroU16::MIN)
+}
+
+fn new_parser(rows: u16, cols: u16) -> vt100::Parser {
+    vt100::Parser::new(nz(rows), nz(cols), 2000)
+}
+
+fn repaint(parser: &Arc<Mutex<vt100::Parser>>) -> Vec<u8> {
+    let parser = parser.lock().unwrap();
+    let screen = parser.screen();
+    let mut out = b"\x1b[0m\x1b[2J\x1b[H".to_vec();
+    out.extend_from_slice(screen.contents_formatted().as_bytes());
+    let (row, col) = screen.cursor_position();
+    out.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+    if screen.hide_cursor() {
+        out.extend_from_slice(b"\x1b[?25l");
+    } else {
+        out.extend_from_slice(b"\x1b[?25h");
+    }
+    out
+}
+
+fn preview(parser: &Arc<Mutex<vt100::Parser>>) -> Vec<String> {
+    let parser = parser.lock().unwrap();
+    let text = parser.screen().contents();
+    let mut lines: Vec<String> = text
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(5)
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    lines.reverse();
+    lines
 }
 
 fn pty_size(cols: u16, rows: u16) -> PtySize {
@@ -64,18 +103,21 @@ fn create_session(
         master: Mutex::new(pair.master),
         writer: Mutex::new(writer),
         out: out.clone(),
+        screen: Arc::new(Mutex::new(new_parser(rows, cols))),
         child: Mutex::new(child),
     });
 
     // Always drain the pty, even when nobody is attached: otherwise a chatty
     // shell would block once the pty buffer fills.
     let out_pump = out.clone();
+    let screen = session.screen.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    screen.lock().unwrap().process(&buf[..n]);
                     let sender = out_pump.lock().unwrap().clone();
                     if let Some(tx) = sender {
                         if tx.send(buf[..n].to_vec()).is_err() {
@@ -103,6 +145,7 @@ fn list(shared: &Arc<Shared>) -> Vec<SessionInfo> {
             name: s.name.lock().unwrap().clone(),
             alive: s.alive.load(Ordering::SeqCst),
             created: s.created,
+            preview: preview(&s.screen),
         })
         .collect();
     infos.sort_by_key(|s| s.id);
@@ -130,12 +173,15 @@ fn attach(
     rows: u16,
 ) {
     let _ = session.master.lock().unwrap().resize(pty_size(cols, rows));
+    session.screen.lock().unwrap().set_size(nz(rows), nz(cols));
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     *session.out.lock().unwrap() = Some(tx);
     if write_json(stream, &Resp::Ok).is_err() {
         *session.out.lock().unwrap() = None;
         return;
     }
+    // Replay the daemon's screen so reattaching never lands on a blank view.
+    let _ = write_frame(stream, TAG_DATA, &repaint(&session.screen));
 
     let mut socket = match stream.try_clone() {
         Ok(s) => s,
@@ -163,6 +209,7 @@ fn attach(
                     match req {
                         Req::Resize { cols, rows } => {
                             let _ = session.master.lock().unwrap().resize(pty_size(cols, rows));
+                            session.screen.lock().unwrap().set_size(nz(rows), nz(cols));
                         }
                         Req::Detach => break,
                         _ => {}

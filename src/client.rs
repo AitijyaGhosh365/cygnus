@@ -232,6 +232,89 @@ fn attach_loop(client: &mut Client, id: u64, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn clip(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        if used >= width {
+            break;
+        }
+        out.push(ch);
+        used += 1;
+    }
+    out
+}
+
+fn pad(text: &str, width: usize) -> String {
+    let clipped = clip(text, width);
+    format!("{clipped:<width$}")
+}
+
+fn draw_preview(
+    out: &mut impl Write,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    session: &SessionInfo,
+) -> Result<()> {
+    if w < 10 || h < 4 {
+        return Ok(());
+    }
+    let inner = w.saturating_sub(2) as usize;
+    queue!(
+        out,
+        MoveTo(x, y),
+        SetForegroundColor(BORDER),
+        Print(format!("╭{}╮", "─".repeat(inner))),
+        ResetColor
+    )?;
+    queue!(
+        out,
+        MoveTo(x + 2, y),
+        SetAttribute(Attribute::Bold),
+        SetForegroundColor(PURPLE),
+        Print(clip(&session.name, inner.saturating_sub(4))),
+        ResetColor
+    )?;
+
+    let mut lines = session.preview.clone();
+    if lines.is_empty() {
+        lines.push("(no output yet)".to_string());
+    }
+    let body = h.saturating_sub(2) as usize;
+    let start = lines.len().saturating_sub(body);
+    for (i, line) in lines[start..].iter().enumerate() {
+        let row = y + 1 + i as u16;
+        queue!(
+            out,
+            MoveTo(x, row),
+            SetForegroundColor(BORDER),
+            Print("│"),
+            ResetColor,
+            MoveTo(x + 2, row),
+            SetForegroundColor(DIM),
+            Print(clip(line, inner.saturating_sub(2))),
+            ResetColor,
+            MoveTo(x + w - 1, row),
+            SetForegroundColor(BORDER),
+            Print("│"),
+            ResetColor
+        )?;
+    }
+    queue!(
+        out,
+        MoveTo(x, y + h - 1),
+        SetForegroundColor(BORDER),
+        Print(format!("╰{}╯", "─".repeat(inner))),
+        ResetColor
+    )?;
+    Ok(())
+}
+
 struct Tui {
     client: Client,
     sessions: Vec<SessionInfo>,
@@ -380,6 +463,13 @@ impl Tui {
         let (cols, rows) = terminal::size()?;
         let width = cols as usize;
         let height = rows as usize;
+        let show_preview = width >= 74;
+        let list_w = if show_preview {
+            (width * 55 / 100).max(40).min(width.saturating_sub(20))
+        } else {
+            width
+        };
+        let name_w = list_w.saturating_sub(26).clamp(10, 26);
 
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
         queue!(
@@ -394,7 +484,7 @@ impl Tui {
             ResetColor,
             MoveTo(width.saturating_sub(18) as u16, 0),
             SetForegroundColor(DIM),
-            Print(format!("{} sessions", self.sessions.len())),
+            Print(clip(&format!("{} sessions", self.sessions.len()), 18)),
             ResetColor
         )?;
         queue!(
@@ -424,6 +514,12 @@ impl Tui {
         for (row, session) in self.sessions.iter().enumerate().skip(start).take(visible) {
             let active = row == self.selected;
             let y = 3 + (row - start) as u16;
+            let age = age(session.created);
+            let (dot, label) = if session.alive {
+                (TEAL, "alive")
+            } else {
+                (RED, "exited")
+            };
             queue!(out, MoveTo(0, y))?;
             if active {
                 queue!(
@@ -447,31 +543,34 @@ impl Tui {
                     out,
                     SetAttribute(Attribute::Bold),
                     SetForegroundColor(Color::White),
-                    Print(format!("{:<24}", session.name)),
+                    Print(pad(&session.name, name_w)),
                     ResetColor
                 )?;
             } else {
                 queue!(
                     out,
                     SetForegroundColor(Color::Grey),
-                    Print(format!("{:<24}", session.name)),
+                    Print(pad(&session.name, name_w)),
                     ResetColor
                 )?;
             }
-            let (dot, label) = if session.alive {
-                (TEAL, "alive")
-            } else {
-                (RED, "exited")
-            };
             queue!(
                 out,
                 SetForegroundColor(dot),
                 Print("● "),
                 ResetColor,
                 SetForegroundColor(DIM),
-                Print(format!("{label:<8} {}", age(session.created))),
+                Print(format!("{label:<8} {age}")),
                 ResetColor
             )?;
+        }
+
+        if show_preview {
+            if let Some(session) = self.sessions.get(self.selected) {
+                let box_w = width.saturating_sub(list_w + 3) as u16;
+                let box_h = (height.saturating_sub(6)).min(9).max(4) as u16;
+                draw_preview(out, list_w as u16 + 2, 3, box_w, box_h, session)?;
+            }
         }
 
         let hint_y = height.saturating_sub(2) as u16;
@@ -479,7 +578,10 @@ impl Tui {
             out,
             MoveTo(1, hint_y),
             SetForegroundColor(DIM),
-            Print("↑↓ move  ·  ↵ attach  ·  a new  ·  r rename  ·  x kill  ·  q quit"),
+            Print(clip(
+                "↑↓ move  ·  ↵ attach  ·  a new  ·  r rename  ·  x kill  ·  q quit",
+                width.saturating_sub(2)
+            )),
             ResetColor
         )?;
 
@@ -491,14 +593,14 @@ impl Tui {
                 SetForegroundColor(PURPLE),
                 Print("rename: "),
                 ResetColor,
-                Print(buffer),
+                Print(clip(buffer, width.saturating_sub(10))),
                 Print("▌")
             )?;
         } else if !self.status.is_empty() {
             queue!(
                 out,
                 SetForegroundColor(DIM),
-                Print(&self.status),
+                Print(clip(&self.status, width.saturating_sub(2))),
                 ResetColor
             )?;
         } else {

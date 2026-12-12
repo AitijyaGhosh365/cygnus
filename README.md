@@ -4,8 +4,10 @@
 reattach to — with no tmux, no prefix keys, and no 500 ms Escape delay.
 
 Sessions live in a tiny background daemon (spawned automatically) that owns
-their ptys. The `berth` client is a session list; `↵` attaches, `Ctrl-]`
-detaches instantly and leaves the shell running.
+their ptys **and their terminal screen state**. The `berth` client shows a live
+preview of each session; `↵` attaches, `Ctrl-]` detaches instantly and leaves
+the shell running. Reattaching replays the screen, so you never land on a blank
+terminal.
 
 ```
   berth  session dock                                         2 sessions
@@ -69,10 +71,14 @@ berth (client)  ──unix socket──  berth --daemon
 - One binary. `berth --daemon` runs the server; the client auto-spawns it
   detached (`setsid`, stdio on `/dev/null`) and talks to it over
   `$XDG_RUNTIME_DIR/berth.sock` (or `/tmp/berth-$UID.sock`).
-- Each session owns a pty and a shell. The daemon always drains the pty, even
-  with no client attached, so a chatty program never blocks on a full buffer.
-- Attach is a raw byte relay: keystrokes go to the pty, output comes back.
-  There is no terminal screen model in the daemon.
+- Each session owns a pty and a shell, plus a `vt100` screen model. The daemon
+  always drains the pty, even with no client attached, so a chatty program
+  never blocks — and output produced while detached is parsed into the screen
+  instead of being thrown away.
+- Attach first replays the daemon's current screen (styles + cursor), then
+  switches to a raw byte relay: keystrokes go to the pty, output comes back.
+- The session list asks the daemon for each screen's last lines, so the preview
+  pane is live without a second connection.
 - The list is a small [crossterm](https://crates.io/crates/crossterm) UI; the
   daemon uses [portable-pty](https://crates.io/crates/portable-pty).
 - Frames are length-prefixed (`tag:u8`, `len:u32`, payload); JSON for control,
@@ -80,9 +86,8 @@ berth (client)  ──unix socket──  berth --daemon
 
 ## Limitations (v1)
 
-- No screen model: output produced while detached is discarded (the daemon
-  drains it), and reattaching shows a fresh screen. Shells are fine; a
-  full-screen app may need a keypress to redraw.
+- No scrollback browsing yet: the daemon keeps 2000 lines, but the UI only
+  shows/repaints the current screen.
 - One attached client per session.
 - Sessions die with the daemon; `berth stop` kills them all.
 - Unix only.

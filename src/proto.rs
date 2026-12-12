@@ -11,6 +11,7 @@ pub struct SessionInfo {
     pub name: String,
     pub alive: bool,
     pub created: u64,
+    pub preview: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
