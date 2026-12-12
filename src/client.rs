@@ -237,6 +237,7 @@ struct Tui {
     sessions: Vec<SessionInfo>,
     selected: usize,
     rename: Option<String>,
+    rename_fresh: bool,
     status: String,
 }
 
@@ -254,6 +255,7 @@ impl Tui {
             sessions,
             selected: 0,
             rename: None,
+            rename_fresh: false,
             status: String::new(),
         })
     }
@@ -288,10 +290,19 @@ impl Tui {
                     }
                 }
                 KeyCode::Backspace => {
-                    buffer.pop();
+                    if self.rename_fresh {
+                        buffer.clear();
+                        self.rename_fresh = false;
+                    } else {
+                        buffer.pop();
+                    }
                 }
                 KeyCode::Char(ch) => {
                     if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                        if self.rename_fresh {
+                            buffer.clear();
+                            self.rename_fresh = false;
+                        }
                         buffer.push(ch);
                     }
                 }
@@ -357,6 +368,7 @@ impl Tui {
             KeyCode::Char('r') => {
                 if let Some(session) = self.sessions.get(self.selected) {
                     self.rename = Some(session.name.clone());
+                    self.rename_fresh = true;
                 }
             }
             _ => {}
