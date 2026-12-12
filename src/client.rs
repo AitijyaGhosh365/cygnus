@@ -1,10 +1,13 @@
 use crate::proto::*;
+use crate::term::Scanner;
 use anyhow::{bail, Context, Result};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     execute, queue,
-    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
+    style::{
+        Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+    },
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use std::io::{Read, Write};
@@ -232,6 +235,280 @@ fn attach_loop(client: &mut Client, id: u64, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn popup_geometry(cols: u16, rows: u16) -> (u16, u16, u16, u16) {
+    let w = ((cols as u32 * 95 / 100) as u16)
+        .min(cols)
+        .max(12.min(cols));
+    let h = ((rows as u32 * 80 / 100) as u16).min(rows).max(6.min(rows));
+    (
+        (cols.saturating_sub(w)) / 2,
+        (rows.saturating_sub(h)) / 2,
+        w,
+        h,
+    )
+}
+
+fn nz(value: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(value).unwrap_or(std::num::NonZeroU16::MIN)
+}
+
+fn term_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(index) => Color::AnsiValue(index),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb { r, g, b },
+    }
+}
+
+fn draw_popup_chrome(
+    out: &mut impl Write,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    title: &str,
+) -> Result<()> {
+    let inner = w.saturating_sub(2) as usize;
+    queue!(
+        out,
+        MoveTo(x, y),
+        SetForegroundColor(BORDER),
+        Print("\u{256d}"),
+        Print("\u{2500}".repeat(inner)),
+        Print("\u{256e}"),
+        ResetColor
+    )?;
+    let label: String = title.chars().take(inner.saturating_sub(2)).collect();
+    queue!(
+        out,
+        MoveTo(x + 1, y),
+        SetForegroundColor(PURPLE),
+        SetAttribute(Attribute::Bold),
+        Print(format!(" {label} ")),
+        SetAttribute(Attribute::Reset),
+        ResetColor
+    )?;
+    for row in 0..h.saturating_sub(2) {
+        queue!(
+            out,
+            MoveTo(x, y + 1 + row),
+            SetForegroundColor(BORDER),
+            Print("\u{2502}"),
+            MoveTo(x + w - 1, y + 1 + row),
+            Print("\u{2502}"),
+            ResetColor
+        )?;
+    }
+    queue!(
+        out,
+        MoveTo(x, y + h - 1),
+        SetForegroundColor(BORDER),
+        Print("\u{2570}"),
+        Print("\u{2500}".repeat(inner)),
+        Print("\u{256f}"),
+        ResetColor
+    )?;
+    Ok(())
+}
+
+fn draw_popup_cells(
+    out: &mut impl Write,
+    screen: &vt100::Screen,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+) -> Result<()> {
+    let inner_w = w.saturating_sub(2);
+    let inner_h = h.saturating_sub(2);
+    for row in 0..inner_h {
+        for col in 0..inner_w {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let mut fg = term_color(cell.fgcolor());
+            let mut bg = term_color(cell.bgcolor());
+            if cell.inverse() {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            queue!(
+                out,
+                MoveTo(x + 1 + col, y + 1 + row),
+                SetForegroundColor(fg),
+                SetBackgroundColor(bg)
+            )?;
+            if cell.bold() {
+                queue!(out, SetAttribute(Attribute::Bold))?;
+            }
+            if cell.italic() {
+                queue!(out, SetAttribute(Attribute::Italic))?;
+            }
+            if cell.underline() {
+                queue!(out, SetAttribute(Attribute::Underlined))?;
+            }
+            let text = cell.contents();
+            queue!(
+                out,
+                Print(if text.is_empty() { " " } else { text }),
+                SetAttribute(Attribute::Reset)
+            )?;
+        }
+    }
+    if !screen.hide_cursor() {
+        let (crow, ccol) = screen.cursor_position();
+        if crow < inner_h && ccol < inner_w {
+            if let Some(cell) = screen.cell(crow, ccol) {
+                let fg = term_color(cell.bgcolor());
+                let bg = term_color(cell.fgcolor());
+                queue!(
+                    out,
+                    MoveTo(x + 1 + ccol, y + 1 + crow),
+                    SetForegroundColor(fg),
+                    SetBackgroundColor(bg),
+                    Print(" "),
+                    ResetColor
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draws the session as a floating popup over the list. The daemon's screen
+/// is parsed locally so the session keeps its colors and layout, and keys go
+/// straight to the pty. Ctrl-] closes the popup; the session keeps running.
+fn attach_popup(client: &mut Client, tui: &Tui, session: &SessionInfo) -> Result<()> {
+    let (mut cols, mut rows) = terminal::size()?;
+    let (mut x, mut y, mut w, mut h) = popup_geometry(cols, rows);
+    if w < 4 || h < 4 {
+        bail!("terminal too small for the popup");
+    }
+    let mut parser = vt100::Parser::new(nz(h - 2), nz(w - 2), 0);
+    match client.request(&Req::Attach {
+        id: session.id,
+        cols: w - 2,
+        rows: h - 2,
+    })? {
+        Resp::Ok => {}
+        Resp::Error(err) => bail!(err),
+        _ => bail!("attach failed"),
+    }
+
+    let stdin_fd = libc::STDIN_FILENO;
+    let socket_fd = client.stream.as_raw_fd();
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    let mut stdin = std::io::stdin();
+    let mut buf = [0u8; 8192];
+    let mut scanner = Scanner::new();
+    let mut dirty = true;
+    let mut full = true;
+    let mut last_draw = Instant::now() - Duration::from_millis(100);
+    let mut last_size = Instant::now();
+
+    loop {
+        if last_size.elapsed() >= Duration::from_millis(100) {
+            last_size = Instant::now();
+            if let Ok(size) = terminal::size() {
+                if size != (cols, rows) {
+                    (cols, rows) = size;
+                    let (nx, ny, nw, nh) = popup_geometry(cols, rows);
+                    if nw < 4 || nh < 4 {
+                        break;
+                    }
+                    x = nx;
+                    y = ny;
+                    w = nw;
+                    h = nh;
+                    parser = vt100::Parser::new(nz(h - 2), nz(w - 2), 0);
+                    write_json(
+                        &mut client.stream,
+                        &Req::Resize {
+                            cols: w - 2,
+                            rows: h - 2,
+                        },
+                    )?;
+                    full = true;
+                    dirty = true;
+                }
+            }
+        }
+
+        if dirty && last_draw.elapsed() >= Duration::from_millis(15) {
+            if full {
+                tui.draw(&mut out, false)?;
+                draw_popup_chrome(&mut out, x, y, w, h, &session.name)?;
+                full = false;
+            }
+            draw_popup_cells(&mut out, parser.screen(), x, y, w, h)?;
+            out.flush()?;
+            dirty = false;
+            last_draw = Instant::now();
+        }
+
+        let mut fds = [
+            libc::pollfd {
+                fd: stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: socket_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 25) };
+        if ready < 0 {
+            break;
+        }
+
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            match read_frame(&mut client.reader) {
+                Ok((TAG_DATA, payload)) => {
+                    parser.process(&payload);
+                    let cursor = parser.screen().cursor_position();
+                    let replies = scanner.scan(&payload, cursor);
+                    if !replies.is_empty() {
+                        write_frame(&mut client.stream, TAG_DATA, &replies)?;
+                    }
+                    dirty = true;
+                }
+                Ok(_) => break,
+                Err(_) => break,
+            }
+        }
+
+        if fds[0].revents & libc::POLLIN != 0 {
+            let n = stdin.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let mut data = Vec::with_capacity(n);
+            let mut detach = false;
+            for &byte in &buf[..n] {
+                if byte == DETACH {
+                    detach = true;
+                } else {
+                    data.push(byte);
+                }
+            }
+            if !data.is_empty() {
+                write_frame(&mut client.stream, TAG_DATA, &data)?;
+            }
+            if detach {
+                break;
+            }
+        }
+    }
+
+    let _ = write_json(&mut client.stream, &Req::Detach);
+    out.flush()?;
+    Ok(())
+}
+
 fn clip(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -411,11 +688,12 @@ impl Tui {
             }
             KeyCode::Enter => {
                 if let Some(session) = self.sessions.get(self.selected).cloned() {
-                    let result = attach_loop(&mut self.client, session.id, &session.name);
-                    self.client = Client::connect()?;
+                    let mut client = Client::connect()?;
+                    let result = attach_popup(&mut client, &*self, &session);
+                    drop(client);
                     self.refresh()?;
                     self.status = match result {
-                        Ok(()) => format!("detached from {}", session.name),
+                        Ok(()) => format!("closed {}", session.name),
                         Err(err) => format!("{err:#}"),
                     };
                 }
@@ -459,7 +737,7 @@ impl Tui {
         Ok(Flow::Continue)
     }
 
-    fn draw(&self, out: &mut impl Write) -> Result<()> {
+    fn draw(&self, out: &mut impl Write, preview: bool) -> Result<()> {
         let (cols, rows) = terminal::size()?;
         let width = cols as usize;
         let height = rows as usize;
@@ -565,7 +843,7 @@ impl Tui {
             )?;
         }
 
-        if show_preview {
+        if preview && show_preview {
             if let Some(session) = self.sessions.get(self.selected) {
                 let box_w = width.saturating_sub(list_w + 3) as u16;
                 let box_h = (height.saturating_sub(6)).min(9).max(4) as u16;
@@ -625,7 +903,7 @@ pub fn run_tui() -> Result<()> {
     let result = (|| -> Result<()> {
         let mut tui = Tui::new()?;
         loop {
-            tui.draw(&mut out)?;
+            tui.draw(&mut out, true)?;
             if event::poll(Duration::from_millis(400))? {
                 match event::read()? {
                     Event::Key(key) => {

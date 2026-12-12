@@ -5,9 +5,10 @@ reattach to — with no tmux, no prefix keys, and no 500 ms Escape delay.
 
 Sessions live in a tiny background daemon (spawned automatically) that owns
 their ptys **and their terminal screen state**. The `berth` client shows a live
-preview of each session; `↵` attaches, `Ctrl-]` detaches instantly and leaves
-the shell running. Reattaching replays the screen, so you never land on a blank
-terminal.
+preview of each session; `↵` opens it in a floating popup over the list,
+`Ctrl-]` closes the popup instantly and leaves the shell running. Reopening
+replays the screen, so you never land on a blank terminal. `berth attach <name>`
+gives the same session as a full-screen terminal.
 
 ```
   berth  session dock                                         2 sessions
@@ -47,12 +48,12 @@ reboot) ends them.
 | Context | Key | Action |
 | --- | --- | --- |
 | list | `↑` `↓` / `j` `k` | move |
-| list | `↵` | attach |
+| list | `↵` | open a floating popup |
 | list | `a` | new session |
 | list | `r` | rename |
 | list | `x` | kill |
 | list | `q` | quit (sessions keep running) |
-| session | `Ctrl-]` | detach (instant; the session keeps running) |
+| popup | `Ctrl-]` | close (instant; the session keeps running) |
 
 `Esc` is deliberately **not** the detach key: full-screen programs (vim, less,
 fzf) need it. `Ctrl-]` is a single byte, so detaching is immediate — unlike
@@ -75,11 +76,14 @@ berth (client)  ──unix socket──  berth --daemon
   always drains the pty, even with no client attached, so a chatty program
   never blocks — and output produced while detached is parsed into the screen
   instead of being thrown away.
-- While nobody is attached the daemon also answers the terminal capability
-  queries a shell sends before drawing (DA1, XTVERSION, OSC 10/11) — a bare pty
-  is not a terminal, and fish, for example, waits forever without those replies.
-- Attach first replays the daemon's current screen (styles + cursor), then
-  switches to a raw byte relay: keystrokes go to the pty, output comes back.
+- While nobody is attached the daemon answers the terminal capability queries
+  a program sends before drawing (DA1, CPR, XTVERSION, OSC 10/11, kitty
+  keyboard) — a bare pty is not a terminal, and fish, for example, waits
+  forever without those replies.
+- Opening a session draws the daemon's screen (styles + cursor) inside a
+  centered popup over the list; a local `vt100` parser keeps it current, keys
+  go to the pty, and the popup client answers the session's queries itself.
+  The full-screen `berth attach` relies on the real terminal for those.
 - The session list asks the daemon for each screen's last lines, so the preview
   pane is live without a second connection.
 - The list is a small [crossterm](https://crates.io/crates/crossterm) UI; the
