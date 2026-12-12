@@ -14,7 +14,7 @@ pub struct Session {
     pub alive: Arc<AtomicBool>,
     pub created: u64,
     pub master: Mutex<Box<dyn MasterPty + Send>>,
-    pub writer: Mutex<Box<dyn Write + Send>>,
+    pub writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pub out: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     pub screen: Arc<Mutex<vt100::Parser>>,
     pub child: Mutex<Box<dyn Child + Send + Sync>>,
@@ -62,6 +62,62 @@ fn preview(parser: &Arc<Mutex<vt100::Parser>>) -> Vec<String> {
     lines
 }
 
+/// Answers the terminal capability queries a shell sends before drawing
+/// (DA1, XTVERSION, OSC 10/11). A pty is not a terminal: without these
+/// replies fish waits forever and paints nothing.
+struct Responder {
+    replies: Vec<u8>,
+}
+
+impl Responder {
+    fn new() -> Self {
+        Self {
+            replies: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.replies.extend_from_slice(bytes);
+    }
+}
+
+impl vte::Perform for Responder {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
+        match action {
+            'c' => {
+                let first = params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first())
+                    .copied()
+                    .unwrap_or(0);
+                if intermediates.is_empty() && first == 0 {
+                    self.push(b"\x1b[?62;22c");
+                }
+            }
+            'q' if intermediates.contains(&b'>') => self.push(b"\x1bP>|berth 0.1.0\x1b\\"),
+            'u' if intermediates.contains(&b'?') => self.push(b"\x1b[?0u"),
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if params.len() >= 2 && params[1] == b"?" {
+            match params[0] {
+                b"11" => self.push(b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
+                b"10" => self.push(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\"),
+                _ => {}
+            }
+        }
+    }
+}
+
 fn pty_size(cols: u16, rows: u16) -> PtySize {
     PtySize {
         rows,
@@ -89,7 +145,7 @@ fn create_session(
     drop(pair.slave);
 
     let mut reader = pair.master.try_clone_reader()?;
-    let writer = pair.master.take_writer()?;
+    let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
 
     let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
     let out: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
@@ -101,7 +157,7 @@ fn create_session(
         alive: alive.clone(),
         created: now_secs(),
         master: Mutex::new(pair.master),
-        writer: Mutex::new(writer),
+        writer: writer.clone(),
         out: out.clone(),
         screen: Arc::new(Mutex::new(new_parser(rows, cols))),
         child: Mutex::new(child),
@@ -111,12 +167,27 @@ fn create_session(
     // shell would block once the pty buffer fills.
     let out_pump = out.clone();
     let screen = session.screen.clone();
+    let write_pump = session.writer.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let mut scanner = vte::Parser::new();
+        let mut responder = Responder::new();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    // Only when detached: an attached client's real terminal
+                    // answers these itself, and double replies confuse apps.
+                    if out_pump.lock().unwrap().is_none() {
+                        scanner.advance(&mut responder, &buf[..n]);
+                        if !responder.replies.is_empty() {
+                            if let Ok(mut writer) = write_pump.lock() {
+                                let _ = writer.write_all(&responder.replies);
+                                let _ = writer.flush();
+                            }
+                            responder.replies.clear();
+                        }
+                    }
                     screen.lock().unwrap().process(&buf[..n]);
                     let sender = out_pump.lock().unwrap().clone();
                     if let Some(tx) = sender {

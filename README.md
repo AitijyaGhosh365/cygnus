@@ -75,6 +75,9 @@ berth (client)  ──unix socket──  berth --daemon
   always drains the pty, even with no client attached, so a chatty program
   never blocks — and output produced while detached is parsed into the screen
   instead of being thrown away.
+- While nobody is attached the daemon also answers the terminal capability
+  queries a shell sends before drawing (DA1, XTVERSION, OSC 10/11) — a bare pty
+  is not a terminal, and fish, for example, waits forever without those replies.
 - Attach first replays the daemon's current screen (styles + cursor), then
   switches to a raw byte relay: keystrokes go to the pty, output comes back.
 - The session list asks the daemon for each screen's last lines, so the preview
