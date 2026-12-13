@@ -1022,6 +1022,7 @@ struct Tui {
     focus: bool,
     goto: Option<String>,
     clipboard: Option<String>,
+    confirm_kill: Option<ConfirmKill>,
 }
 
 struct Live {
@@ -1039,6 +1040,11 @@ struct Live {
 enum Flow {
     Continue,
     Quit,
+}
+
+struct ConfirmKill {
+    path: Vec<usize>,
+    name: String,
 }
 
 impl Tui {
@@ -1060,6 +1066,7 @@ impl Tui {
             focus: false,
             goto: None,
             clipboard: None,
+            confirm_kill: None,
         };
         if tui.sync_tree() {
             tui.save();
@@ -1348,6 +1355,39 @@ impl Tui {
         }
     }
 
+    fn kill_entry(&mut self, path: Vec<usize>) -> Result<()> {
+        match tree::at(&self.items, &path).cloned() {
+            Some(Item::Slot { id }) => {
+                let name = self
+                    .session_for(id)
+                    .map(|session| session.name.clone())
+                    .unwrap_or_default();
+                let _ = self.client.request(&Req::Kill { id });
+                tree::remove(&mut self.items, &path);
+                self.clamp_selection();
+                self.save();
+                self.status = format!("killed {name}");
+                self.refresh()?;
+            }
+            Some(Item::Group { .. }) => {
+                let empty = tree::at(&self.items, &path)
+                    .and_then(tree::group)
+                    .map(|(_, _, children)| children.is_empty())
+                    .unwrap_or(false);
+                if empty {
+                    tree::remove(&mut self.items, &path);
+                    self.clamp_selection();
+                    self.save();
+                    self.status = "group removed".to_string();
+                } else {
+                    self.status = "group not empty".to_string();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, key: KeyEvent) -> Result<Flow> {
         if self.rename.is_some() {
             let text = self.rename.take().unwrap_or_default();
@@ -1426,6 +1466,19 @@ impl Tui {
             if keep {
                 self.rename = Some(buf.into_iter().collect());
                 self.rename_cursor = cur;
+            }
+            return Ok(Flow::Continue);
+        }
+
+        if let Some(confirm) = self.confirm_kill.take() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    self.kill_entry(confirm.path)?;
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {}
+                _ => {
+                    self.confirm_kill = Some(confirm);
+                }
             }
             return Ok(Flow::Continue);
         }
@@ -1563,34 +1616,20 @@ impl Tui {
                 let Some(entry) = self.focused() else {
                     return Ok(Flow::Continue);
                 };
-                match entry.kind {
-                    FlatKind::Slot(id) => {
-                        let name = self
-                            .session_for(id)
-                            .map(|session| session.name.clone())
-                            .unwrap_or_default();
-                        let _ = self.client.request(&Req::Kill { id });
-                        tree::remove(&mut self.items, &entry.path);
-                        self.clamp_selection();
-                        self.save();
-                        self.status = format!("killed {name}");
-                        self.refresh()?;
-                    }
-                    FlatKind::Group => {
-                        let empty = tree::at(&self.items, &entry.path)
-                            .and_then(tree::group)
-                            .map(|(_, _, children)| children.is_empty())
-                            .unwrap_or(false);
-                        if empty {
-                            tree::remove(&mut self.items, &entry.path);
-                            self.clamp_selection();
-                            self.save();
-                            self.status = "group removed".to_string();
-                        } else {
-                            self.status = "group not empty".to_string();
-                        }
-                    }
-                }
+                let name = match entry.kind {
+                    FlatKind::Slot(id) => self
+                        .session_for(id)
+                        .map(|session| session.name.clone())
+                        .unwrap_or_default(),
+                    FlatKind::Group => tree::at(&self.items, &entry.path)
+                        .and_then(tree::group)
+                        .map(|(name, _, _)| name.to_string())
+                        .unwrap_or_default(),
+                };
+                self.confirm_kill = Some(ConfirmKill {
+                    path: entry.path.clone(),
+                    name,
+                });
             }
             KeyCode::Char('z') => {
                 let path = self.focused_path();
@@ -2136,7 +2175,13 @@ impl Tui {
         let flat = self.flat();
         let count = flat.len();
         let pos_text = format!("{}/{}", self.selected + 1, count);
-        let status_txt = if self.status.is_empty() {
+        let confirm_txt = self
+            .confirm_kill
+            .as_ref()
+            .map(|c| format!(" kill {}? y/n ", clip(&c.name, 18)));
+        let status_txt = if let Some(ct) = confirm_txt {
+            ct
+        } else if self.status.is_empty() {
             String::new()
         } else {
             format!(" {} ", clip(&self.status, 28))
@@ -2169,6 +2214,8 @@ impl Tui {
                 "↑↓ reorder  esc done"
             } else if self.rename.is_some() {
                 "↵ apply  esc cancel"
+            } else if self.confirm_kill.is_some() {
+                "y confirm  n cancel"
             } else if HELP_FULL.chars().count() <= room {
                 HELP_FULL
             } else {
@@ -2185,7 +2232,11 @@ impl Tui {
                     out,
                     MoveTo(pos_x as u16, y),
                     SetBackgroundColor(BAR_BG),
-                    SetForegroundColor(ACCENT),
+                    SetForegroundColor(if self.confirm_kill.is_some() {
+                        Color::Red
+                    } else {
+                        ACCENT
+                    }),
                     Print(&status_txt)
                 )?;
                 pos_x += status_txt.chars().count();
