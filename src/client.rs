@@ -1073,10 +1073,14 @@ impl Tui {
         match ev.kind {
             MouseEventKind::ScrollUp if over_list => self.step(-1),
             MouseEventKind::ScrollDown if over_list => self.step(1),
-            MouseEventKind::Down(MouseButton::Left) if over_list => {
-                if let Some(idx) = self.list_index_at(ev.row, rows) {
-                    self.selected = idx;
-                    self.focus = false;
+            MouseEventKind::Down(MouseButton::Left) => {
+                if over_list {
+                    if let Some(idx) = self.list_index_at(ev.row, rows) {
+                        self.selected = idx;
+                        self.focus = false;
+                    }
+                } else if self.live.is_some() {
+                    self.focus = true;
                 }
             }
             _ => {}
@@ -1890,6 +1894,7 @@ pub fn run_tui() -> Result<()> {
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         let mut last_refresh = Instant::now() - Duration::from_secs(10);
+        let mut mouse_on = true;
         loop {
             let (cols, rows) = terminal::size()?;
             let (_, live_w) = pane_layout((cols as usize).max(24), true);
@@ -1897,6 +1902,18 @@ pub fn run_tui() -> Result<()> {
                 live_w.saturating_sub(2) as u16,
                 rows.saturating_sub(2) as u16,
             )?;
+
+            // Keep mouse tracking off while typing into the terminal so the
+            // shell doesn't receive raw mouse sequences as keystrokes.
+            let want_mouse = !tui.focus;
+            if want_mouse != mouse_on {
+                if want_mouse {
+                    execute!(out, EnableMouseCapture)?;
+                } else {
+                    execute!(out, DisableMouseCapture)?;
+                }
+                mouse_on = want_mouse;
+            }
 
             // stream the session's screen into the right pane
             if let Some(live) = tui.live.as_mut() {
