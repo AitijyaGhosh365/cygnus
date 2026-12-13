@@ -16,7 +16,7 @@ gives the same session as a full-screen terminal.
                  ▀▀▀▀▀   █   ▀▀▀▀▀ █ ▀▄█ ▀▀▀▀▀ ▀▀▀▀▀
                   ☽ persistent terminal sessions ☾
 
-         ↑↓ nav · ↵ open · a new · r rename · x kill · q quit
+         ↑↓ nav · 1–9 jump · ↵ open · a add · g group · r rename · m move · x delete · q quit
  ╭─ SESSIONS ──────────────────────╮  ╭─ api ──────────── ● alive ─╮
  │ ▶ 1 ● api                   12m │  │ cwd   ~/Projects/api      │
  │   2 ● logs                   3s │  │ cmd   /usr/bin/fish       │
@@ -57,10 +57,14 @@ reboot) ends them.
 | Context | Key | Action |
 | --- | --- | --- |
 | list | `↑` `↓` / `j` `k` | move |
-| list | `↵` | open a floating popup |
+| list | `1`–`9` | jump to that row |
+| list | `↵` | open a floating popup; collapse or expand a group |
 | list | `a` | new session |
-| list | `r` | rename |
-| list | `x` | kill |
+| list | `g` | new group |
+| list | `r` | rename session or group |
+| list | `m` | move mode: `↑` `↓` reorders, `↵` or `Esc` finishes |
+| list | `x` | delete session or group (a group must be empty) |
+| list | `z` | collapse all groups |
 | list | `q` | quit (sessions keep running) |
 | popup | `Esc` / `Ctrl-]` | close (instant; the session keeps running) |
 | popup (vim, less) | `Ctrl-]` | close; `Esc` goes to the program |
@@ -69,6 +73,24 @@ reboot) ends them.
 programs (vim, less, fzf) switch to the alternate screen, so there `Esc` is
 passed through to the program and `Ctrl-]` remains the way out. Both are single
 bytes — no tmux-style Escape timeout.
+
+## Groups & order
+
+The list is a client-side tree of sessions and groups. Press `g` to create a
+group, `r` to rename a session or group, and `↵` on a group to collapse or
+expand it. `x` deletes the selected item; deleting a non-empty group is
+refused, so move its sessions out first.
+
+Groups and ordering are UI organization only — sessions still live in the
+daemon, and rearranging the list never restarts or reattaches them. The layout
+is saved on the client at `~/.local/state/cygnus/ui.json` (or
+`$XDG_STATE_HOME/cygnus/ui.json` when that variable is set).
+
+Press `m` to enter move mode, then `↑`/`↓` to reorder the selected item; `↵` or
+`Esc` finishes. Moving a session past the boundary of an expanded group puts it
+into — or out of — that group, so reordering also regroups. Collapse state is
+part of the saved layout; `z` collapses all groups. Sessions created by the CLI
+appear at the end of the list.
 
 ## How it works
 
@@ -98,6 +120,9 @@ cygnus (client)  ──unix socket──  cygnus --daemon
   pane is live without a second connection.
 - The list is a small [crossterm](https://crates.io/crates/crossterm) UI; the
   daemon uses [portable-pty](https://crates.io/crates/portable-pty).
+- Groups and order are client-side only: the client keeps a tree of groups and
+  session ids, persists it to `ui.json`, and reconciles it with the daemon's
+  session list, appending new sessions at the end.
 - Frames are length-prefixed (`tag:u8`, `len:u32`, payload); JSON for control,
   raw bytes for terminal data.
 

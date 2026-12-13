@@ -16,6 +16,11 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::tree::{self, FlatEntry, FlatKind, Item};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 const PURPLE: Color = Color::Rgb {
     r: 192,
     g: 132,
@@ -40,11 +45,6 @@ const MUTED: Color = Color::Rgb {
     r: 75,
     g: 85,
     b: 99,
-};
-const ACTIVE: Color = Color::Rgb {
-    r: 243,
-    g: 232,
-    b: 255,
 };
 const ALIVE: Color = Color::Rgb {
     r: 16,
@@ -703,8 +703,9 @@ fn draw_card(out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()>
     Ok(())
 }
 
-const HELP_FULL: &str = "↑↓ nav · ↵ open · a new · r rename · x kill · q quit";
-const HELP_SHORT: &str = "↑↓ · ↵ · a · r · x · q";
+const HELP_FULL: &str =
+    "↑↓ nav · 1–9 jump · ↵ open · a add · g group · r rename · m move · x delete · q quit";
+const HELP_SHORT: &str = "↑↓ · 1–9 · ↵ · a · g · r · m · x · q";
 const TAGLINE: &str = "persistent terminal sessions";
 
 fn draw_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str) -> Result<()> {
@@ -756,12 +757,109 @@ fn short_cwd(path: &str) -> String {
     }
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct UiState {
+    #[serde(default)]
+    items: Vec<Item>,
+}
+
+fn ui_path() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir).join("cygnus").join("ui.json"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/state/cygnus/ui.json"))
+}
+
+fn load_items() -> Vec<Item> {
+    ui_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<UiState>(&bytes).ok())
+        .map(|state| state.items)
+        .unwrap_or_default()
+}
+
+fn collect_group_names(items: &[Item], names: &mut Vec<String>) {
+    for item in items {
+        if let Item::Group { name, children, .. } = item {
+            names.push(name.clone());
+            collect_group_names(children, names);
+        }
+    }
+}
+
+fn unique_group_name(items: &[Item]) -> String {
+    let mut names = Vec::new();
+    collect_group_names(items, &mut names);
+    let mut n = 1;
+    loop {
+        let candidate = format!("Group {n}");
+        if !names.iter().any(|name| *name == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn draw_preview_lines(
+    out: &mut impl Write,
+    cx: u16,
+    y: u16,
+    cw: usize,
+    body: usize,
+    lines: &[String],
+    empty: Option<&str>,
+) -> Result<()> {
+    let shown = lines.len().min(body);
+    let start = lines.len().saturating_sub(shown);
+    let label = if lines.is_empty() {
+        String::new()
+    } else if lines.len() <= body {
+        format!("{} lines", lines.len())
+    } else {
+        format!("{}–{}", start + 1, lines.len())
+    };
+    if !label.is_empty() {
+        queue!(
+            out,
+            MoveTo(cx + (cw.saturating_sub(label.chars().count())) as u16, y + 1),
+            SetForegroundColor(MUTED),
+            Print(label),
+            ResetColor
+        )?;
+    }
+    if lines.is_empty() {
+        if let Some(message) = empty {
+            queue!(out, MoveTo(cx, y + 2))?;
+            print_gradient(out, message, false)?;
+        }
+        return Ok(());
+    }
+    for (i, line) in lines[start..].iter().enumerate() {
+        let text = if line.is_empty() { " " } else { line.as_str() };
+        queue!(
+            out,
+            MoveTo(cx, y + 2 + i as u16),
+            Print(clip(text, cw)),
+            ResetColor
+        )?;
+    }
+    Ok(())
+}
+
 struct Tui {
     client: Client,
     sessions: Vec<SessionInfo>,
+    items: Vec<Item>,
     selected: usize,
+    move_mode: bool,
     status: String,
     rename: Option<String>,
+    rename_path: Option<Vec<usize>>,
     rename_fresh: bool,
 }
 
@@ -774,23 +872,144 @@ impl Tui {
     fn new() -> Result<Self> {
         let mut client = Client::connect()?;
         let sessions = client.sessions()?;
-        Ok(Self {
+        let mut tui = Self {
             client,
             sessions,
+            items: load_items(),
             selected: 0,
-            rename: None,
-            rename_fresh: false,
+            move_mode: false,
             status: String::new(),
-        })
+            rename: None,
+            rename_path: None,
+            rename_fresh: false,
+        };
+        if tui.sync_tree() {
+            tui.save();
+        }
+        Ok(tui)
+    }
+
+    fn flat(&self) -> Vec<FlatEntry> {
+        tree::flatten(&self.items)
+    }
+
+    fn focused(&self) -> Option<FlatEntry> {
+        self.flat().into_iter().nth(self.selected)
+    }
+
+    fn focused_path(&self) -> Option<Vec<usize>> {
+        self.focused().map(|entry| entry.path)
+    }
+
+    fn session_for(&self, id: u64) -> Option<&SessionInfo> {
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    fn session_index(&self, id: u64) -> Option<usize> {
+        self.sessions.iter().position(|session| session.id == id)
+    }
+
+    fn select_path(&mut self, path: &[usize]) {
+        let flat = self.flat();
+        self.selected = match tree::find_flat(&flat, path) {
+            Some(pos) => pos,
+            None => self.selected.min(flat.len().saturating_sub(1)),
+        };
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.flat().len();
+        if self.selected >= len {
+            self.selected = len.saturating_sub(1);
+        }
+    }
+
+    fn step(&mut self, delta: isize) {
+        let len = self.flat().len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    fn save(&self) {
+        let Some(path) = ui_path() else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&UiState {
+            items: self.items.clone(),
+        }) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+
+    fn sync_tree(&mut self) -> bool {
+        let ids: HashSet<u64> = self.sessions.iter().map(|session| session.id).collect();
+        let order: Vec<u64> = self.sessions.iter().map(|session| session.id).collect();
+        let mut known: HashSet<u64> = tree::slot_ids(&self.items).into_iter().collect();
+        let dirty = known.iter().any(|id| !ids.contains(id))
+            || order.iter().any(|id| !known.contains(id));
+        tree::prune(&mut self.items, &ids);
+        tree::append_missing(&mut self.items, &mut known, &order);
+        dirty
     }
 
     fn refresh(&mut self) -> Result<()> {
-        let sessions = self.client.sessions()?;
-        self.sessions = sessions;
-        if self.selected >= self.sessions.len() {
-            self.selected = self.sessions.len().saturating_sub(1);
+        let path = self.focused_path();
+        self.sessions = self.client.sessions()?;
+        if self.sync_tree() {
+            self.save();
+        }
+        match path
+            .as_deref()
+            .and_then(|path| tree::find_flat(&self.flat(), path))
+        {
+            Some(pos) => self.selected = pos,
+            None => self.clamp_selection(),
         }
         Ok(())
+    }
+
+    fn apply_rename(&mut self, path: Option<Vec<usize>>, name: String) -> Result<()> {
+        let Some(path) = path else {
+            return Ok(());
+        };
+        match tree::at(&self.items, &path).cloned() {
+            Some(Item::Group { .. }) if path.len() == 1 => {
+                tree::rename_group(&mut self.items, path[0], name.clone());
+                self.save();
+                self.status = format!("renamed to {name}");
+            }
+            Some(Item::Slot { id }) => {
+                let _ = self.client.request(&Req::Rename {
+                    id,
+                    name: name.clone(),
+                });
+                self.status = format!("renamed to {name}");
+                self.refresh()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn move_focused(&mut self, up: bool) {
+        let Some(path) = self.focused_path() else {
+            return;
+        };
+        let moved = if up {
+            tree::move_up(&mut self.items, &path)
+        } else {
+            tree::move_down(&mut self.items, &path)
+        };
+        if let Some(path) = moved {
+            self.save();
+            self.select_path(&path);
+        }
     }
 
     fn handle(&mut self, key: KeyEvent) -> Result<Flow> {
@@ -798,19 +1017,15 @@ impl Tui {
             match key.code {
                 KeyCode::Esc => {
                     self.rename = None;
+                    self.rename_path = None;
                 }
                 KeyCode::Enter => {
                     let name = buffer.trim().to_string();
+                    let path = self.rename_path.clone();
                     self.rename = None;
+                    self.rename_path = None;
                     if !name.is_empty() {
-                        if let Some(session) = self.sessions.get(self.selected) {
-                            let _ = self.client.request(&Req::Rename {
-                                id: session.id,
-                                name: name.clone(),
-                            });
-                            self.status = format!("renamed to {name}");
-                            self.refresh()?;
-                        }
+                        self.apply_rename(path, name)?;
                     }
                 }
                 KeyCode::Backspace => {
@@ -835,31 +1050,50 @@ impl Tui {
             return Ok(Flow::Continue);
         }
 
+        if self.move_mode {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('m') => self.move_mode = false,
+                KeyCode::Up => self.move_focused(true),
+                KeyCode::Down => self.move_focused(false),
+                _ => {}
+            }
+            return Ok(Flow::Continue);
+        }
+
         match key.code {
             KeyCode::Char('q') => return Ok(Flow::Quit),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok(Flow::Quit)
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.selected > 0 {
-                    self.selected -= 1;
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected + 1 < self.sessions.len() {
-                    self.selected += 1;
-                }
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::Char(ch @ '1'..='9') => {
+                let index = ch as usize - '1' as usize;
+                let len = self.flat().len();
+                self.selected = index.min(len.saturating_sub(1));
             }
             KeyCode::Enter => {
-                if let Some(session) = self.sessions.get(self.selected).cloned() {
-                    let mut client = Client::connect()?;
-                    let result = attach_popup(&mut client, &*self, &session);
-                    drop(client);
-                    self.refresh()?;
-                    self.status = match result {
-                        Ok(()) => format!("closed {}", session.name),
-                        Err(err) => format!("{err:#}"),
-                    };
+                let Some(entry) = self.focused() else {
+                    return Ok(Flow::Continue);
+                };
+                match entry.kind {
+                    FlatKind::Group => {
+                        tree::toggle_group(&mut self.items, entry.path[0]);
+                        self.save();
+                        self.select_path(&entry.path);
+                    }
+                    FlatKind::Slot(id) => {
+                        if let Some(session) = self.session_for(id).cloned() {
+                            let mut client = Client::connect()?;
+                            let result = attach_popup(&mut client, &*self, &session);
+                            drop(client);
+                            self.refresh()?;
+                            self.status = match result {
+                                Ok(()) => format!("closed {}", session.name),
+                                Err(err) => format!("{err:#}"),
+                            };
+                        }
+                    }
                 }
             }
             KeyCode::Char('a') => {
@@ -873,27 +1107,94 @@ impl Tui {
                     rows,
                 })? {
                     Resp::Id(id) => {
+                        let path = self.focused_path().unwrap_or_default();
+                        let new_path = tree::add_slot(&mut self.items, &path, id);
+                        self.save();
                         self.status = format!("opened {name}");
                         self.refresh()?;
-                        if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
-                            self.selected = pos;
-                        }
+                        self.select_path(&new_path);
                     }
                     Resp::Error(err) => self.status = err,
                     _ => {}
                 }
             }
-            KeyCode::Char('x') => {
-                if let Some(session) = self.sessions.get(self.selected).cloned() {
-                    let _ = self.client.request(&Req::Kill { id: session.id });
-                    self.status = format!("killed {}", session.name);
-                    self.refresh()?;
-                }
+            KeyCode::Char('g') => {
+                let name = unique_group_name(&self.items);
+                let path = tree::add_group(&mut self.items, name.clone());
+                self.save();
+                self.select_path(&path);
+                self.status = format!("added {name}");
             }
             KeyCode::Char('r') => {
-                if let Some(session) = self.sessions.get(self.selected) {
-                    self.rename = Some(session.name.clone());
+                let Some(entry) = self.focused() else {
+                    return Ok(Flow::Continue);
+                };
+                let label = match entry.kind {
+                    FlatKind::Slot(id) => self.session_for(id).map(|session| session.name.clone()),
+                    FlatKind::Group => tree::at(&self.items, &entry.path)
+                        .and_then(tree::group)
+                        .map(|(name, _, _)| name.to_string()),
+                };
+                if let Some(label) = label {
+                    self.rename = Some(label);
+                    self.rename_path = Some(entry.path);
                     self.rename_fresh = true;
+                }
+            }
+            KeyCode::Char('m') => self.move_mode = true,
+            KeyCode::Char('x') => {
+                let Some(entry) = self.focused() else {
+                    return Ok(Flow::Continue);
+                };
+                match entry.kind {
+                    FlatKind::Slot(id) => {
+                        let name = self
+                            .session_for(id)
+                            .map(|session| session.name.clone())
+                            .unwrap_or_default();
+                        let _ = self.client.request(&Req::Kill { id });
+                        tree::remove(&mut self.items, &entry.path);
+                        self.clamp_selection();
+                        self.save();
+                        self.status = format!("killed {name}");
+                        self.refresh()?;
+                    }
+                    FlatKind::Group => {
+                        let empty = tree::at(&self.items, &entry.path)
+                            .and_then(tree::group)
+                            .map(|(_, _, children)| children.is_empty())
+                            .unwrap_or(false);
+                        if empty {
+                            tree::remove(&mut self.items, &entry.path);
+                            self.clamp_selection();
+                            self.save();
+                            self.status = "group removed".to_string();
+                        } else {
+                            self.status = "group not empty".to_string();
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('z') => {
+                let path = self.focused_path();
+                tree::collapse_all(&mut self.items);
+                self.save();
+                match path {
+                    Some(path) => {
+                        let flat = self.flat();
+                        let pos = tree::find_flat(&flat, &path).or_else(|| {
+                            if path.len() == 2 {
+                                tree::find_flat(&flat, &path[..1])
+                            } else {
+                                None
+                            }
+                        });
+                        match pos {
+                            Some(pos) => self.selected = pos,
+                            None => self.clamp_selection(),
+                        }
+                    }
+                    None => self.clamp_selection(),
                 }
             }
             _ => {}
@@ -1081,7 +1382,8 @@ impl Tui {
             ResetColor
         )?;
 
-        if self.sessions.is_empty() {
+        let flat = self.flat();
+        if flat.is_empty() {
             queue!(
                 out,
                 MoveTo(cx, y + 2),
@@ -1093,7 +1395,7 @@ impl Tui {
         }
 
         let body = (h - 3) as usize;
-        let count = self.sessions.len();
+        let count = flat.len();
         let scrolling = count > body;
         let cap = body.saturating_sub(usize::from(scrolling) * 2).max(1);
         let half = cap / 2;
@@ -1110,6 +1412,7 @@ impl Tui {
         let end = (start + cap).min(count);
         let above = start;
         let below = count - end;
+        let index_w = count.to_string().len();
 
         let mut row_y = y + 2;
         if above > 0 {
@@ -1122,9 +1425,8 @@ impl Tui {
             )?;
             row_y += 1;
         }
-        let index_w = count.to_string().len();
         for idx in start..end {
-            self.draw_session_row(out, cx, row_y, cw, index_w, idx)?;
+            self.draw_entry_row(out, cx, row_y, cw, index_w, idx, &flat[idx])?;
             row_y += 1;
         }
         if below > 0 {
@@ -1139,7 +1441,7 @@ impl Tui {
         Ok(())
     }
 
-    fn draw_session_row(
+    fn draw_entry_row(
         &self,
         out: &mut impl Write,
         cx: u16,
@@ -1147,80 +1449,131 @@ impl Tui {
         cw: usize,
         index_w: usize,
         idx: usize,
+        entry: &FlatEntry,
     ) -> Result<()> {
-        let session = &self.sessions[idx];
         let active = idx == self.selected;
-        let age_text = age(session.created);
-        let age_w = age_text.chars().count();
-        let name_w = cw.saturating_sub(2 + index_w + 1 + 2 + age_w + 1).max(4);
-
+        let cursor = if active {
+            if self.move_mode {
+                "↕ "
+            } else {
+                "▶ "
+            }
+        } else {
+            "  "
+        };
         queue!(
             out,
             MoveTo(cx, y),
             SetForegroundColor(if active { PURPLE } else { MUTED }),
-            Print(if active { "▶ " } else { "  " }),
+            Print(cursor),
             ResetColor,
             MoveTo(cx + 2, y),
             SetForegroundColor(DIM),
             Print(format!("{:>width$} ", idx + 1, width = index_w)),
             ResetColor
         )?;
-        let dot_x = cx + (2 + index_w + 1) as u16;
-        queue!(
-            out,
-            MoveTo(dot_x, y),
-            SetForegroundColor(if session.alive { ALIVE } else { RED }),
-            Print("● "),
-            ResetColor
-        )?;
-
-        let name_x = dot_x + 2;
-        let color = session_color(idx);
-        if active && self.rename.is_some() {
-            let buffer = self.rename.clone().unwrap_or_default();
-            queue!(
-                out,
-                MoveTo(name_x, y),
-                SetForegroundColor(color),
-                SetAttribute(Attribute::Bold),
-                Print(clip(&format!("{buffer}▌"), name_w)),
-                SetAttribute(Attribute::Reset),
-                ResetColor
-            )?;
-        } else if active {
-            queue!(
-                out,
-                MoveTo(name_x, y),
-                SetForegroundColor(color),
-                SetAttribute(Attribute::Bold),
-                Print(clip(&session.name, name_w)),
-                SetAttribute(Attribute::Reset),
-                ResetColor
-            )?;
-        } else {
-            queue!(
-                out,
-                MoveTo(name_x, y),
-                SetForegroundColor(color),
-                Print(clip(&session.name, name_w)),
-                ResetColor
-            )?;
+        let glyph_x = cx + (2 + index_w + 1) as u16;
+        let renaming = active && self.rename_path.as_deref() == Some(entry.path.as_slice());
+        match entry.kind {
+            FlatKind::Group => {
+                let Some(item) = tree::at(&self.items, &entry.path) else {
+                    return Ok(());
+                };
+                let Some((name, collapsed, children)) = tree::group(item) else {
+                    return Ok(());
+                };
+                let count_text = children.len().to_string();
+                let count_w = count_text.chars().count();
+                queue!(
+                    out,
+                    MoveTo(glyph_x, y),
+                    SetForegroundColor(MUTED),
+                    Print(if collapsed { "▸ " } else { "▾ " }),
+                    ResetColor
+                )?;
+                let name_x = glyph_x + 2;
+                let name_w = cw
+                    .saturating_sub((name_x - cx) as usize + count_w + 1)
+                    .max(4);
+                let label = if renaming {
+                    format!("{}▌", self.rename.as_deref().unwrap_or(""))
+                } else {
+                    name.to_string()
+                };
+                queue!(
+                    out,
+                    MoveTo(name_x, y),
+                    SetForegroundColor(PURPLE),
+                    SetAttribute(Attribute::Bold),
+                    Print(clip(&label, name_w)),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor,
+                    MoveTo(cx + (cw.saturating_sub(count_w)) as u16, y),
+                    SetForegroundColor(MUTED),
+                    Print(&count_text),
+                    ResetColor
+                )?;
+            }
+            FlatKind::Slot(id) => {
+                let session = self.session_for(id);
+                let alive = session.map(|session| session.alive).unwrap_or(false);
+                queue!(
+                    out,
+                    MoveTo(glyph_x, y),
+                    SetForegroundColor(if alive { ALIVE } else { RED }),
+                    Print("● "),
+                    ResetColor
+                )?;
+                let mut name_x = glyph_x + 2;
+                if entry.indent > 0 {
+                    queue!(
+                        out,
+                        MoveTo(name_x, y),
+                        SetForegroundColor(MUTED),
+                        Print("└ "),
+                        ResetColor
+                    )?;
+                    name_x += 2;
+                }
+                let age_text = session.map(|session| age(session.created)).unwrap_or_default();
+                let age_w = age_text.chars().count();
+                let name_w = cw
+                    .saturating_sub((name_x - cx) as usize + age_w + 1)
+                    .max(4);
+                let color = session_color(self.session_index(id).unwrap_or(idx));
+                let name = session.map(|session| session.name.as_str()).unwrap_or("?");
+                let label = if renaming {
+                    format!("{}▌", self.rename.as_deref().unwrap_or(""))
+                } else {
+                    name.to_string()
+                };
+                queue!(out, MoveTo(name_x, y), SetForegroundColor(color))?;
+                if active {
+                    queue!(out, SetAttribute(Attribute::Bold))?;
+                }
+                queue!(out, Print(clip(&label, name_w)))?;
+                if active {
+                    queue!(out, SetAttribute(Attribute::Reset))?;
+                }
+                queue!(out, ResetColor)?;
+                if !age_text.is_empty() {
+                    queue!(
+                        out,
+                        MoveTo(cx + (cw.saturating_sub(age_w)) as u16, y),
+                        SetForegroundColor(MUTED),
+                        Print(&age_text),
+                        ResetColor
+                    )?;
+                }
+            }
         }
-
-        let age_x = cx + (cw.saturating_sub(age_w)) as u16;
-        queue!(
-            out,
-            MoveTo(age_x, y),
-            SetForegroundColor(MUTED),
-            Print(&age_text),
-            ResetColor
-        )?;
         Ok(())
     }
 
     fn draw_info_card(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
         draw_card(out, x, y, w, h)?;
-        let Some(session) = self.sessions.get(self.selected) else {
+        let flat = self.flat();
+        let Some(entry) = flat.get(self.selected) else {
             return Ok(());
         };
         let cw = (w - 4) as usize;
@@ -1228,37 +1581,72 @@ impl Tui {
             return Ok(());
         }
         let cx = x + 2;
-        let status = if session.alive {
-            "● alive"
-        } else {
-            "● exited"
+        let (title, right, right_color, color, fields): (
+            String,
+            String,
+            Color,
+            Color,
+            Vec<(&str, String)>,
+        ) = match entry.kind {
+            FlatKind::Slot(id) => {
+                let Some(session) = self.session_for(id) else {
+                    return Ok(());
+                };
+                (
+                    session.name.clone(),
+                    if session.alive { "● alive" } else { "● exited" }.to_string(),
+                    if session.alive { ALIVE } else { RED },
+                    session_color(self.session_index(id).unwrap_or(self.selected)),
+                    vec![
+                        ("cwd", short_cwd(&session.cwd)),
+                        ("cmd", session.cmd.clone()),
+                        ("since", format!("{} ago", age(session.created))),
+                    ],
+                )
+            }
+            FlatKind::Group => {
+                let Some((name, collapsed, children)) =
+                    tree::at(&self.items, &entry.path).and_then(tree::group)
+                else {
+                    return Ok(());
+                };
+                let count = children.len();
+                (
+                    name.to_string(),
+                    format!("{count} session{}", if count == 1 { "" } else { "s" }),
+                    MUTED,
+                    PURPLE,
+                    vec![
+                        ("slots", count.to_string()),
+                        (
+                            "state",
+                            if collapsed { "collapsed" } else { "expanded" }.to_string(),
+                        ),
+                    ],
+                )
+            }
         };
-        let name_w = cw.saturating_sub(status.chars().count() + 2).max(4);
+        let name_w = cw.saturating_sub(right.chars().count() + 2).max(4);
         queue!(
             out,
             MoveTo(cx, y + 1),
-            SetForegroundColor(session_color(self.selected)),
+            SetForegroundColor(color),
             SetAttribute(Attribute::Bold),
-            Print(clip(&session.name, name_w)),
+            Print(clip(&title, name_w)),
             SetAttribute(Attribute::Reset),
             ResetColor
         )?;
         queue!(
             out,
             MoveTo(
-                cx + (cw.saturating_sub(status.chars().count())) as u16,
+                cx + (cw.saturating_sub(right.chars().count())) as u16,
                 y + 1
             ),
-            SetForegroundColor(if session.alive { ALIVE } else { RED }),
-            Print(status),
+            SetForegroundColor(right_color),
+            Print(&right),
             ResetColor
         )?;
 
-        let fields: [(&str, String); 3] = [
-            ("cwd", short_cwd(&session.cwd)),
-            ("cmd", session.cmd.clone()),
-            ("since", format!("{} ago", age(session.created))),
-        ];
         for (i, (label, value)) in fields.iter().enumerate() {
             let fy = y + 3 + i as u16;
             queue!(
@@ -1267,7 +1655,11 @@ impl Tui {
                 SetForegroundColor(DIM),
                 Print(format!("{label:<6}")),
                 ResetColor,
-                SetForegroundColor(if i == 2 { MUTED } else { Color::Reset }),
+                SetForegroundColor(if i + 1 == fields.len() {
+                    MUTED
+                } else {
+                    Color::Reset
+                }),
                 Print(clip(value, cw.saturating_sub(6))),
                 ResetColor
             )?;
@@ -1298,61 +1690,65 @@ impl Tui {
             SetAttribute(Attribute::Reset),
             ResetColor
         )?;
-        let Some(session) = self.sessions.get(self.selected) else {
+        let flat = self.flat();
+        let Some(entry) = flat.get(self.selected) else {
             return Ok(());
         };
         let body = (h - 3) as usize;
-        let lines = &session.preview;
-        let shown = lines.len().min(body);
-        let start = lines.len().saturating_sub(shown);
-        let label = if lines.is_empty() {
-            String::new()
-        } else if lines.len() <= body {
-            format!("{} lines", lines.len())
-        } else {
-            format!("{}–{}", start + 1, lines.len())
-        };
-        if !label.is_empty() {
-            queue!(
-                out,
-                MoveTo(
-                    cx + (cw.saturating_sub(label.chars().count())) as u16,
-                    y + 1
-                ),
-                SetForegroundColor(MUTED),
-                Print(label),
-                ResetColor
-            )?;
-        }
-        if lines.is_empty() {
-            let message = if session.alive {
-                "no output yet"
-            } else {
-                "session ended"
-            };
-            queue!(out, MoveTo(cx, y + 2))?;
-            print_gradient(out, message, false)?;
-            return Ok(());
-        }
-        for (i, line) in lines[start..].iter().enumerate() {
-            let text = if line.is_empty() { " " } else { line.as_str() };
-            queue!(
-                out,
-                MoveTo(cx, y + 2 + i as u16),
-                Print(clip(text, cw)),
-                ResetColor
-            )?;
+        match entry.kind {
+            FlatKind::Slot(id) => {
+                let Some(session) = self.session_for(id) else {
+                    return Ok(());
+                };
+                let empty = if session.alive {
+                    "no output yet"
+                } else {
+                    "session ended"
+                };
+                draw_preview_lines(out, cx, y, cw, body, &session.preview, Some(empty))?;
+            }
+            FlatKind::Group => {
+                let Some((_, _, children)) =
+                    tree::at(&self.items, &entry.path).and_then(tree::group)
+                else {
+                    return Ok(());
+                };
+                if children.is_empty() {
+                    draw_preview_lines(out, cx, y, cw, body, &[], Some("empty group"))?;
+                } else {
+                    let lines: Vec<String> = children
+                        .iter()
+                        .filter_map(|child| match child {
+                            Item::Slot { id } => Some(
+                                self.session_for(*id)
+                                    .map(|session| session.name.clone())
+                                    .unwrap_or_else(|| format!("#{id}")),
+                            ),
+                            Item::Group { .. } => None,
+                        })
+                        .collect();
+                    draw_preview_lines(out, cx, y, cw, body, &lines, None)?;
+                }
+            }
         }
         Ok(())
     }
 
     fn draw_status(&self, out: &mut impl Write, x: u16, y: u16, width: usize) -> Result<()> {
         let total = self.sessions.len();
-        let alive = self.sessions.iter().filter(|s| s.alive).count();
-        let summary = format!(
-            "{total} session{} · {alive} alive",
+        let mut groups = Vec::new();
+        collect_group_names(&self.items, &mut groups);
+        let mut summary = format!(
+            "{total} session{}",
             if total == 1 { "" } else { "s" }
         );
+        if !groups.is_empty() {
+            summary.push_str(&format!(
+                " · {} group{}",
+                groups.len(),
+                if groups.len() == 1 { "" } else { "s" }
+            ));
+        }
         queue!(
             out,
             MoveTo(
@@ -1363,7 +1759,9 @@ impl Tui {
             Print(&summary),
             ResetColor
         )?;
-        let left = if self.rename.is_some() {
+        let left = if self.move_mode {
+            "↕ move mode · ↑↓ reorder · esc done".to_string()
+        } else if self.rename.is_some() {
             "rename · ↵ save · esc cancel".to_string()
         } else {
             self.status.clone()

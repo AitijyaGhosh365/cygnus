@@ -2,6 +2,7 @@ mod client;
 mod daemon;
 mod proto;
 mod term;
+mod tree;
 
 use anyhow::Result;
 
