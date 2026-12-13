@@ -63,6 +63,10 @@ const GROUP: Color = Color::Rgb {
 };
 const DETACH: u8 = 0x1d; // Ctrl-]
 
+// Powerline round caps for the selection pill (need a Nerd Font / Powerline font).
+const CAP_LEFT: &str = "\u{e0b6}";
+const CAP_RIGHT: &str = "\u{e0b4}";
+
 struct Client {
     stream: UnixStream,
     reader: UnixStream,
@@ -1354,11 +1358,9 @@ impl Tui {
             return Ok(());
         }
         let body = (h as usize).saturating_sub(1);
-        let extra = 2usize; // the rounded selection box turns one row into three
-        let scrolling = count + extra > body;
-        let cap = body
-            .saturating_sub(extra + if scrolling { 2 } else { 0 })
-            .max(1);
+        // The selection is now a single-row pill, so no extra rows are needed.
+        let scrolling = count > body;
+        let cap = body.saturating_sub(if scrolling { 2 } else { 0 }).max(1);
         let half = cap / 2;
         let start = if count <= cap {
             0
@@ -1416,27 +1418,39 @@ impl Tui {
     ) -> Result<()> {
         let active = idx == self.selected;
         if active {
+            // Rounded pill: left cap, filled body, right cap.
+            // `x` is already offset by 1 in draw_list, so the left cap sits in the margin.
             queue!(
                 out,
-                MoveTo(x, y),
+                MoveTo(x.saturating_sub(1), y),
+                SetForegroundColor(SEL_BG),
+                SetBackgroundColor(Color::Reset),
+                Print(CAP_LEFT),
                 SetBackgroundColor(SEL_BG),
                 Print(" ".repeat(cw)),
+                SetForegroundColor(SEL_BG),
+                SetBackgroundColor(Color::Reset),
+                Print(CAP_RIGHT),
+                SetBackgroundColor(SEL_BG),
                 MoveTo(x, y)
             )?;
         } else {
             queue!(out, MoveTo(x, y))?;
         }
-        let mut lead = 0usize;
-        if active && self.move_mode {
-            queue!(out, SetForegroundColor(ACCENT), Print("↕ "))?;
-            lead = 2;
-        }
+        // No arrow any more; keep the 2-col gutter so everything stays aligned.
+        let cursor = if active && self.move_mode {
+            "↕ "
+        } else {
+            "  "
+        };
         queue!(
             out,
+            SetForegroundColor(if active { ACCENT } else { MUTED }),
+            Print(cursor),
             SetForegroundColor(DIM),
             Print(format!("{:>width$} ", idx + 1, width = index_w))
         )?;
-        let glyph_x = x + (lead + index_w + 1) as u16;
+        let glyph_x = x + (2 + index_w + 1) as u16;
         let renaming = active && self.rename_path.as_deref() == Some(entry.path.as_slice());
         match entry.kind {
             FlatKind::Group => {
@@ -1694,7 +1708,6 @@ impl Tui {
                     return Ok(());
                 };
                 if let Some(live) = &self.live {
-                    let meta = format!("{}×{}", live.cols, live.rows);
                     if self.focus {
                         queue!(
                             out,
@@ -1704,14 +1717,12 @@ impl Tui {
                             MoveTo(x, y),
                             SetForegroundColor(ON_ACCENT),
                             SetAttribute(Attribute::Bold),
-                            Print(clip(&format!("▶ {}", session.name), cw)),
-                            SetAttribute(Attribute::Reset),
-                            MoveTo(x + (cw.saturating_sub(meta.chars().count())) as u16, y),
-                            Print(&meta),
+                            Print(clip(&session.name, cw)),
+                            SetAttribute(Attribute::NormalIntensity),
                             ResetColor
                         )?;
                     } else {
-                        draw_pane_title(out, x, y, cw, &session.name, &meta)?;
+                        draw_pane_title(out, x, y, cw, &session.name, "")?;
                     }
                     draw_live_cells(out, live.parser.screen(), x, y + 1, cw, body, self.focus)?;
                 } else {
