@@ -864,6 +864,45 @@ fn pane_layout(width: usize, preview: bool) -> (usize, usize) {
     (list_w.max(1), live_w)
 }
 
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn write_osc52(out: &mut impl Write, text: &str) -> Result<()> {
+    let encoded = base64(text.as_bytes());
+    write!(out, "\x1b]52;c;{}\x07", encoded)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn sel_bounds(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16) {
+    if a <= b {
+        (a.0, a.1, b.0, b.1)
+    } else {
+        (b.0, b.1, a.0, a.1)
+    }
+}
+
 fn draw_live_cells(
     out: &mut impl Write,
     screen: &vt100::Screen,
@@ -872,6 +911,7 @@ fn draw_live_cells(
     w: usize,
     h: usize,
     show_cursor: bool,
+    sel: Option<(u16, u16, u16, u16)>,
 ) -> Result<()> {
     for row in 0..h {
         for col in 0..w {
@@ -881,9 +921,13 @@ fn draw_live_cells(
             if cell.is_wide_continuation() {
                 continue;
             }
+            let selected = sel.is_some_and(|(sr, sc, er, ec)| {
+                let (r, c) = (row as u16, col as u16);
+                r >= sr && r <= er && !(r == sr && c < sc) && !(r == er && c > ec)
+            });
             let mut fg = term_color(cell.fgcolor());
             let mut bg = term_color(cell.bgcolor());
-            if cell.inverse() {
+            if cell.inverse() || selected {
                 std::mem::swap(&mut fg, &mut bg);
             }
             queue!(
@@ -943,6 +987,7 @@ struct Tui {
     live: Option<Live>,
     focus: bool,
     goto: Option<String>,
+    clipboard: Option<String>,
 }
 
 struct Live {
@@ -953,6 +998,8 @@ struct Live {
     cols: u16,
     rows: u16,
     scroll: usize,
+    sel_anchor: Option<(u16, u16)>,
+    sel_end: (u16, u16),
 }
 
 enum Flow {
@@ -977,6 +1024,7 @@ impl Tui {
             live: None,
             focus: false,
             goto: None,
+            clipboard: None,
         };
         if tui.sync_tree() {
             tui.save();
@@ -1069,8 +1117,24 @@ impl Tui {
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, cols: u16, rows: u16) {
-        let (list_w, _) = pane_layout((cols as usize).max(24), true);
+        let (list_w, live_w) = pane_layout((cols as usize).max(24), true);
+        let live_x = (list_w + 2) as u16;
+        let cw = live_w.saturating_sub(2) as u16;
+        let body = rows.saturating_sub(2);
         let over_list = (ev.column as usize) < list_w;
+        let cell_at = |col: u16, row: u16| -> Option<(u16, u16)> {
+            if col < live_x + 1 {
+                return None;
+            }
+            let tc = col - (live_x + 1);
+            let tr = row.checked_sub(1)?;
+            if tc < cw && tr < body {
+                Some((tr, tc))
+            } else {
+                None
+            }
+        };
+
         match ev.kind {
             MouseEventKind::ScrollUp => {
                 if over_list {
@@ -1088,12 +1152,50 @@ impl Tui {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if over_list {
+                    if let Some(live) = self.live.as_mut() {
+                        live.sel_anchor = None;
+                    }
                     if let Some(idx) = self.list_index_at(ev.row, rows) {
                         self.selected = idx;
                         self.focus = false;
                     }
-                } else if self.live.is_some() {
+                } else if let Some(cell) = cell_at(ev.column, ev.row) {
+                    if let Some(live) = self.live.as_mut() {
+                        live.sel_anchor = Some(cell);
+                        live.sel_end = cell;
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if !over_list {
+                    if let Some(cell) = cell_at(ev.column, ev.row) {
+                        if let Some(live) = self.live.as_mut() {
+                            if live.sel_anchor.is_some() {
+                                live.sel_end = cell;
+                            }
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if over_list {
+                    return;
+                }
+                let Some(live) = self.live.as_mut() else {
+                    return;
+                };
+                let Some(anchor) = live.sel_anchor.take() else {
+                    return;
+                };
+                let end = live.sel_end;
+                let (sr, sc, er, ec) = sel_bounds(anchor, end);
+                if sr == er && sc == ec {
                     self.focus = true;
+                } else {
+                    let text = live.parser.screen().contents_between(sr, sc, er, ec);
+                    if !text.is_empty() {
+                        self.clipboard = Some(text);
+                    }
                 }
             }
             _ => {}
@@ -1791,6 +1893,8 @@ impl Tui {
             cols,
             rows,
             scroll: 0,
+            sel_anchor: None,
+            sel_end: (0, 0),
         });
         Ok(())
     }
@@ -1840,6 +1944,9 @@ impl Tui {
                     } else {
                         draw_pane_title(out, x, y, cw, &session.name, &scroll_tag)?;
                     }
+                    let sel = live
+                        .sel_anchor
+                        .map(|anchor| sel_bounds(anchor, live.sel_end));
                     draw_live_cells(
                         out,
                         live.parser.screen(),
@@ -1848,6 +1955,7 @@ impl Tui {
                         cw,
                         body,
                         self.focus && live.scroll == 0,
+                        sel,
                     )?;
                 } else {
                     self.draw_preview(out, outer_x, y, w, h)?;
@@ -2092,6 +2200,9 @@ pub fn run_tui() -> Result<()> {
             }
 
             tui.draw(&mut out, true)?;
+            if let Some(text) = tui.clipboard.take() {
+                write_osc52(&mut out, &text)?;
+            }
             std::thread::sleep(Duration::from_millis(15));
         }
     })();
