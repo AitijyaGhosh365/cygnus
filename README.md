@@ -5,27 +5,23 @@ reattach to — with no tmux, no prefix keys, and no 500 ms Escape delay.
 
 Sessions live in a tiny background daemon (spawned automatically) that owns
 their ptys **and their terminal screen state**. The `cygnus` client shows a live
-preview of each session; `↵` opens it in a floating popup over the list,
+preview of each session in a yazi-style three-pane layout (details, sessions,
+preview); `↵` opens it in a floating popup over the list,
 `Esc` or `Ctrl-]` closes the popup instantly and leaves the shell running. Reopening
 replays the screen, so you never land on a blank terminal. `cygnus attach <name>`
 gives the same session as a full-screen terminal.
 
 ```
-                 ▄▀▀▀▀ █   █ ▄▀▀▀▀ █   █ █   █ ▄▀▀▀▀
-                 █      ▀▀▀  █  ▀▀ █▄  █ █   █ ▀▀▀▄
-                 ▀▀▀▀▀   █   ▀▀▀▀▀ █ ▀▄█ ▀▀▀▀▀ ▀▀▀▀▀
-                  ☽ persistent terminal sessions ☾
-
-         ↑↓ nav · 1–9 jump · ↵ open · a add · g group · r rename · m move · x delete · q quit
- ╭─ SESSIONS ──────────────────────╮  ╭─ api ──────────── ● alive ─╮
- │ ▶ 1 ● api                   12m │  │ cwd   ~/Projects/api      │
- │   2 ● logs                   3s │  │ cmd   /usr/bin/fish       │
- │                                 │  ╰───────────────────────────╯
- │                                 │  ╭─ ▍ preview        5 lines ─╮
- │                                 │  │ ~/Projects/api master*    │
- │                                 │  │ ❯                         │
- ╰─────────────────────────────────╯  ╰───────────────────────────╯
- 2 sessions · 2 alive
+ DETAILS                     SESSIONS                           PREVIEW
+ api                         ▶ 1 ● api                    12m   ~/Projects/api master*
+ ● alive  ·  12m ago           2 ● logs                    3s    ❯
+                              ▾ Group 1                       0
+ cwd   ~/Projects/api
+ cmd   /usr/bin/fish
+ since 12m ago
+ id    1
+──────────────────────────────────────────────────────────────────────────
+ ↑↓ nav · 1–9 jump · ↵ open · a add · g group · r rename · m move · x delete · q quit
 ```
 
 ## Build

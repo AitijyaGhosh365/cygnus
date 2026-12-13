@@ -26,11 +26,6 @@ const PURPLE: Color = Color::Rgb {
     g: 132,
     b: 252,
 };
-const BORDER: Color = Color::Rgb {
-    r: 124,
-    g: 58,
-    b: 237,
-};
 const RED: Color = Color::Rgb {
     r: 239,
     g: 68,
@@ -40,6 +35,21 @@ const DIM: Color = Color::Rgb {
     r: 107,
     g: 114,
     b: 128,
+};
+const ACCENT: Color = Color::Rgb {
+    r: 216,
+    g: 180,
+    b: 254,
+};
+const SEL_BG: Color = Color::Rgb {
+    r: 42,
+    g: 36,
+    b: 56,
+};
+const BAR_BG: Color = Color::Rgb {
+    r: 27,
+    g: 24,
+    b: 34,
 };
 const MUTED: Color = Color::Rgb {
     r: 75,
@@ -51,27 +61,6 @@ const ALIVE: Color = Color::Rgb {
     g: 185,
     b: 129,
 };
-const YELLOW: Color = Color::Rgb {
-    r: 219,
-    g: 226,
-    b: 115,
-};
-const SESSION_RGB: [(u8, u8, u8); 8] = [
-    (192, 132, 252),
-    (129, 140, 248),
-    (56, 189, 248),
-    (45, 212, 191),
-    (163, 230, 53),
-    (219, 226, 115),
-    (251, 146, 60),
-    (244, 114, 182),
-];
-const MARK_RGB: [(u8, u8, u8); 4] = [
-    (192, 132, 252),
-    (129, 140, 248),
-    (56, 189, 248),
-    (45, 212, 191),
-];
 
 const DETACH: u8 = 0x1d; // Ctrl-]
 
@@ -622,97 +611,82 @@ fn session_color(index: usize) -> Color {
     Color::Rgb { r, g, b }
 }
 
-fn mark_color(index: usize) -> Color {
-    let (r, g, b) = MARK_RGB[index % MARK_RGB.len()];
-    Color::Rgb { r, g, b }
-}
-
-fn gradient(t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    let scaled = t * (MARK_RGB.len() - 1) as f32;
-    let i = (scaled.floor() as usize).min(MARK_RGB.len() - 2);
-    let f = scaled - i as f32;
-    let (ar, ag, ab) = MARK_RGB[i];
-    let (br, bg, bb) = MARK_RGB[i + 1];
-    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f).round() as u8;
-    Color::Rgb {
-        r: mix(ar, br),
-        g: mix(ag, bg),
-        b: mix(ab, bb),
-    }
-}
-
-fn print_gradient(out: &mut impl Write, text: &str, bold: bool) -> Result<()> {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    if bold {
-        queue!(out, SetAttribute(Attribute::Bold))?;
-    }
-    for (i, ch) in chars.iter().enumerate() {
-        if *ch == ' ' {
-            queue!(out, Print(" "))?;
-            continue;
+fn collect_group_names(items: &[Item], names: &mut Vec<String>) {
+    for item in items {
+        if let Item::Group { name, children, .. } = item {
+            names.push(name.clone());
+            collect_group_names(children, names);
         }
-        let t = if n <= 1 {
-            0.0
-        } else {
-            i as f32 / (n - 1) as f32
-        };
-        queue!(out, SetForegroundColor(gradient(t)), Print(*ch), ResetColor)?;
     }
-    if bold {
-        queue!(out, SetAttribute(Attribute::Reset))?;
-    }
-    Ok(())
 }
 
-fn draw_card(out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
-    if w < 4 || h < 3 {
-        return Ok(());
+fn unique_group_name(items: &[Item]) -> String {
+    let mut names = Vec::new();
+    collect_group_names(items, &mut names);
+    let mut n = 1;
+    loop {
+        let candidate = format!("Group {n}");
+        if !names.iter().any(|name| *name == candidate) {
+            return candidate;
+        }
+        n += 1;
     }
-    let inner = (w - 2) as usize;
+}
+
+fn draw_pane_title(
+    out: &mut impl Write,
+    x: u16,
+    y: u16,
+    w: usize,
+    title: &str,
+    meta: &str,
+) -> Result<()> {
     queue!(
         out,
         MoveTo(x, y),
-        SetForegroundColor(BORDER),
-        Print("\u{256d}"),
-        Print("\u{2500}".repeat(inner)),
-        Print("\u{256e}"),
+        SetForegroundColor(ACCENT),
+        SetAttribute(Attribute::Bold),
+        Print(clip(title, w)),
+        SetAttribute(Attribute::Reset),
         ResetColor
     )?;
-    for row in 1..h - 1 {
+    let meta_w = meta.chars().count();
+    if meta_w > 0 && meta_w + title.chars().count() + 2 <= w {
         queue!(
             out,
-            MoveTo(x, y + row),
-            SetForegroundColor(BORDER),
-            Print("\u{2502}"),
-            MoveTo(x + w - 1, y + row),
-            Print("\u{2502}"),
+            MoveTo(x + (w - meta_w) as u16, y),
+            SetForegroundColor(MUTED),
+            Print(meta),
             ResetColor
         )?;
     }
+    Ok(())
+}
+
+fn draw_field(
+    out: &mut impl Write,
+    x: u16,
+    y: u16,
+    label: &str,
+    value: &str,
+    width: usize,
+) -> Result<()> {
     queue!(
         out,
-        MoveTo(x, y + h - 1),
-        SetForegroundColor(BORDER),
-        Print("\u{2570}"),
-        Print("\u{2500}".repeat(inner)),
-        Print("\u{256f}"),
-        ResetColor
+        MoveTo(x, y),
+        SetForegroundColor(DIM),
+        Print(format!("{label:<7}")),
+        SetForegroundColor(Color::Reset),
+        Print(clip(value, width.saturating_sub(8)))
     )?;
     Ok(())
 }
 
-const HELP_FULL: &str =
-    "↑↓ nav · 1–9 jump · ↵ open · a add · g group · r rename · m move · x delete · q quit";
-const HELP_SHORT: &str = "↑↓ · 1–9 · ↵ · a · g · r · m · x · q";
-const TAGLINE: &str = "persistent terminal sessions";
-
-fn draw_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str) -> Result<()> {
+fn draw_bar_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str) -> Result<()> {
     let mut used = 0usize;
     let mut first = true;
     queue!(out, MoveTo(x, y))?;
-    for (i, part) in text.split(" · ").enumerate() {
+    for part in text.split(" · ") {
         if used >= width {
             break;
         }
@@ -720,11 +694,10 @@ fn draw_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str) ->
             if used + 3 > width {
                 break;
             }
-            queue!(out, SetForegroundColor(MUTED), Print(" · "), ResetColor)?;
+            queue!(out, SetForegroundColor(MUTED), Print(" · "))?;
             used += 3;
         }
         first = false;
-        let color = mark_color(i);
         let (key, rest) = match part.find(' ') {
             Some(split) => (&part[..split], &part[split..]),
             None => (part, ""),
@@ -733,20 +706,34 @@ fn draw_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str) ->
         used += key.chars().count();
         queue!(
             out,
-            SetForegroundColor(color),
+            SetForegroundColor(ACCENT),
             SetAttribute(Attribute::Bold),
             Print(key),
-            SetAttribute(Attribute::Reset),
-            ResetColor
+            SetAttribute(Attribute::Reset)
         )?;
         if used < width && !rest.is_empty() {
             let rest = clip(rest, width - used);
             used += rest.chars().count();
-            queue!(out, SetForegroundColor(color), Print(rest), ResetColor)?;
+            queue!(out, SetForegroundColor(DIM), Print(rest))?;
         }
     }
     Ok(())
 }
+
+const SESSION_RGB: [(u8, u8, u8); 8] = [
+    (192, 132, 252),
+    (129, 140, 248),
+    (56, 189, 248),
+    (45, 212, 191),
+    (163, 230, 53),
+    (219, 226, 115),
+    (251, 146, 60),
+    (244, 114, 182),
+];
+
+const HELP_FULL: &str =
+    "↑↓ nav · 1–9 jump · ↵ open · a add · g group · r rename · m move · x delete · q quit";
+const HELP_SHORT: &str = "↑↓ · 1–9 · ↵ · a · g · r · m · x · q";
 
 fn short_cwd(path: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -781,74 +768,6 @@ fn load_items() -> Vec<Item> {
         .and_then(|bytes| serde_json::from_slice::<UiState>(&bytes).ok())
         .map(|state| state.items)
         .unwrap_or_default()
-}
-
-fn collect_group_names(items: &[Item], names: &mut Vec<String>) {
-    for item in items {
-        if let Item::Group { name, children, .. } = item {
-            names.push(name.clone());
-            collect_group_names(children, names);
-        }
-    }
-}
-
-fn unique_group_name(items: &[Item]) -> String {
-    let mut names = Vec::new();
-    collect_group_names(items, &mut names);
-    let mut n = 1;
-    loop {
-        let candidate = format!("Group {n}");
-        if !names.iter().any(|name| *name == candidate) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-fn draw_preview_lines(
-    out: &mut impl Write,
-    cx: u16,
-    y: u16,
-    cw: usize,
-    body: usize,
-    lines: &[String],
-    empty: Option<&str>,
-) -> Result<()> {
-    let shown = lines.len().min(body);
-    let start = lines.len().saturating_sub(shown);
-    let label = if lines.is_empty() {
-        String::new()
-    } else if lines.len() <= body {
-        format!("{} lines", lines.len())
-    } else {
-        format!("{}–{}", start + 1, lines.len())
-    };
-    if !label.is_empty() {
-        queue!(
-            out,
-            MoveTo(cx + (cw.saturating_sub(label.chars().count())) as u16, y + 1),
-            SetForegroundColor(MUTED),
-            Print(label),
-            ResetColor
-        )?;
-    }
-    if lines.is_empty() {
-        if let Some(message) = empty {
-            queue!(out, MoveTo(cx, y + 2))?;
-            print_gradient(out, message, false)?;
-        }
-        return Ok(());
-    }
-    for (i, line) in lines[start..].iter().enumerate() {
-        let text = if line.is_empty() { " " } else { line.as_str() };
-        queue!(
-            out,
-            MoveTo(cx, y + 2 + i as u16),
-            Print(clip(text, cw)),
-            ResetColor
-        )?;
-    }
-    Ok(())
 }
 
 struct Tui {
@@ -951,8 +870,8 @@ impl Tui {
         let ids: HashSet<u64> = self.sessions.iter().map(|session| session.id).collect();
         let order: Vec<u64> = self.sessions.iter().map(|session| session.id).collect();
         let mut known: HashSet<u64> = tree::slot_ids(&self.items).into_iter().collect();
-        let dirty = known.iter().any(|id| !ids.contains(id))
-            || order.iter().any(|id| !known.contains(id));
+        let dirty =
+            known.iter().any(|id| !ids.contains(id)) || order.iter().any(|id| !known.contains(id));
         tree::prune(&mut self.items, &ids);
         tree::append_missing(&mut self.items, &mut known, &order);
         dirty
@@ -1204,200 +1123,197 @@ impl Tui {
 
     fn draw(&self, out: &mut impl Write, preview: bool) -> Result<()> {
         let (cols, rows) = terminal::size()?;
-        let width = (cols as usize).max(8);
+        let width = (cols as usize).max(24);
         let height = (rows as usize).max(4);
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
 
-        let pad = 1usize;
-        let inner_w = width.saturating_sub(pad * 2);
-        let inner_h = height.saturating_sub(pad * 2);
-        let x0 = pad as u16;
-        let y0 = pad as u16;
-
-        let big_banner = height >= 21 && inner_w >= 37;
-        let banner_rows = if big_banner {
-            5
-        } else if inner_h >= 8 {
-            2
+        let content_h = height.saturating_sub(1);
+        let gap = 2usize;
+        let show_details = preview && width >= 74;
+        let show_preview = preview && width >= 52;
+        let mut details_w = if show_details {
+            (width * 27 / 100).clamp(22, 32)
         } else {
             0
         };
-        let show_help = inner_h >= 12;
-        let show_status = inner_h >= 14;
-        let status_rows = usize::from(show_status);
-
-        let mut y = y0 as usize;
-        if banner_rows > 0 {
-            if big_banner {
-                self.draw_wordmark(out, x0, y as u16, inner_w)?;
-                self.draw_tagline(out, x0, (y + 3) as u16, inner_w)?;
-            } else {
-                self.draw_compact_banner(out, x0, y as u16, inner_w)?;
-            }
-            y += banner_rows;
-        }
-        if show_help {
-            let help = if HELP_FULL.chars().count() <= inner_w {
-                HELP_FULL
-            } else {
-                HELP_SHORT
-            };
-            let sx = x0 + ((inner_w.saturating_sub(help.chars().count())) / 2) as u16;
-            draw_hints(out, sx, y as u16, inner_w, help)?;
-            y += 1;
-        }
-
-        let panes_h = inner_h
-            .saturating_sub(y.saturating_sub(y0 as usize))
-            .saturating_sub(status_rows)
-            .max(3);
-        let show_side = preview && inner_w >= 64;
-        let gap = if show_side { 2 } else { 0 };
-        let left_w = if show_side {
-            (inner_w.saturating_sub(gap) * 52 / 100)
-                .max(30)
-                .min(inner_w)
+        let mut preview_w = if show_preview {
+            (width * 30 / 100).clamp(20, 36)
         } else {
-            inner_w
+            0
         };
-        let right_w = inner_w.saturating_sub(gap + left_w);
-
-        self.draw_list_card(out, x0, y as u16, left_w as u16, panes_h as u16)?;
-
-        if show_side && right_w >= 24 {
-            let rx = x0 + (left_w + gap) as u16;
-            let card_h = if panes_h >= 13 { 7 } else { 0 };
-            if card_h > 0 {
-                self.draw_info_card(out, rx, y as u16, right_w as u16, card_h as u16)?;
-            }
-            let preview_y = y + card_h + usize::from(card_h > 0);
-            let preview_h = panes_h
-                .saturating_sub(card_h + usize::from(card_h > 0))
-                .max(3);
-            self.draw_preview_card(out, rx, preview_y as u16, right_w as u16, preview_h as u16)?;
+        let mut gaps =
+            (if details_w > 0 { 1 } else { 0 } + if preview_w > 0 { 1 } else { 0 }) * gap;
+        let mut list_w = width.saturating_sub(details_w + preview_w + gaps);
+        if list_w < 28 && preview_w > 0 {
+            preview_w = 0;
+            gaps = gaps.saturating_sub(gap);
+            list_w = width.saturating_sub(details_w + gaps);
+        }
+        if list_w < 28 && details_w > 0 {
+            details_w = 0;
+            gaps = gaps.saturating_sub(gap);
+            list_w = width.saturating_sub(preview_w + gaps);
         }
 
-        if show_status {
-            let status_y = (y0 as usize + inner_h).saturating_sub(1) as u16;
-            self.draw_status(out, x0, status_y, inner_w)?;
+        let mut x = 0usize;
+        if details_w > 0 {
+            self.draw_details(out, x as u16, 0, details_w as u16, content_h as u16)?;
+            x += details_w + gap;
         }
-
+        self.draw_list(out, x as u16, 0, list_w as u16, content_h as u16)?;
+        x += list_w + gap;
+        if preview_w > 0 {
+            self.draw_preview(out, x as u16, 0, preview_w as u16, content_h as u16)?;
+        }
+        self.draw_status_bar(out, (height - 1) as u16, width)?;
         out.flush()?;
         Ok(())
     }
 
-    fn draw_wordmark(&self, out: &mut impl Write, x: u16, y: u16, width: usize) -> Result<()> {
-        const MARK: [&str; 3] = [
-            "▄▀▀▀▀ █   █ ▄▀▀▀▀ █   █ █   █ ▄▀▀▀▀",
-            "█      ▀▀▀  █  ▀▀ █▄  █ █   █ ▀▀▀▄ ",
-            "▀▀▀▀▀   █   ▀▀▀▀▀ █ ▀▄█ ▀▀▀▀▀ ▀▀▀▀▀",
-        ];
-        let w = MARK[0].chars().count();
-        let sx = x + ((width.saturating_sub(w)) / 2) as u16;
-        for (row, line) in MARK.iter().enumerate() {
-            for (i, ch) in line.chars().enumerate() {
-                if ch == ' ' {
-                    continue;
-                }
-                let t = if w <= 1 {
-                    0.0
-                } else {
-                    i as f32 / (w - 1) as f32 + row as f32 * 0.06
+    fn draw_details(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        let x = x + 1;
+        let cw = w.saturating_sub(2) as usize;
+        draw_pane_title(out, x, y, cw, "DETAILS", "")?;
+        let Some(entry) = self.focused() else {
+            return Ok(());
+        };
+        let mut row = y + 1;
+        let last = y + h.saturating_sub(1);
+        match entry.kind {
+            FlatKind::Group => {
+                let Some((name, collapsed, children)) =
+                    tree::at(&self.items, &entry.path).and_then(tree::group)
+                else {
+                    return Ok(());
                 };
                 queue!(
                     out,
-                    MoveTo(sx + i as u16, y + row as u16),
-                    SetForegroundColor(gradient(t)),
-                    Print(ch),
+                    MoveTo(x, row),
+                    SetForegroundColor(ACCENT),
+                    SetAttribute(Attribute::Bold),
+                    Print(clip(name, cw)),
+                    SetAttribute(Attribute::Reset),
                     ResetColor
                 )?;
+                row += 1;
+                if row < last {
+                    queue!(
+                        out,
+                        MoveTo(x, row),
+                        SetForegroundColor(DIM),
+                        Print(clip(
+                            &format!(
+                                "{} sessions · {}",
+                                children.len(),
+                                if collapsed { "collapsed" } else { "expanded" }
+                            ),
+                            cw
+                        )),
+                        ResetColor
+                    )?;
+                }
+                row += 2;
+                if row < last {
+                    draw_field(
+                        out,
+                        x,
+                        row,
+                        "state",
+                        if collapsed { "collapsed" } else { "expanded" },
+                        cw,
+                    )?;
+                    row += 1;
+                }
+                if row < last {
+                    draw_field(out, x, row, "slots", &children.len().to_string(), cw)?;
+                }
+                row += 2;
+                for child in children {
+                    if row >= last {
+                        break;
+                    }
+                    if let Item::Slot { id } = child {
+                        let label = self
+                            .session_for(*id)
+                            .map(|session| session.name.as_str())
+                            .unwrap_or("?");
+                        queue!(
+                            out,
+                            MoveTo(x, row),
+                            SetForegroundColor(MUTED),
+                            Print("└ "),
+                            SetForegroundColor(session_color(*id as usize)),
+                            Print(clip(label, cw.saturating_sub(2))),
+                            ResetColor
+                        )?;
+                        row += 1;
+                    }
+                }
+            }
+            FlatKind::Slot(id) => {
+                let Some(session) = self.session_for(id) else {
+                    return Ok(());
+                };
+                queue!(
+                    out,
+                    MoveTo(x, row),
+                    SetForegroundColor(session_color(self.session_index(id).unwrap_or(0))),
+                    SetAttribute(Attribute::Bold),
+                    Print(clip(&session.name, cw)),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+                row += 1;
+                if row < last {
+                    queue!(
+                        out,
+                        MoveTo(x, row),
+                        SetForegroundColor(if session.alive { ALIVE } else { RED }),
+                        Print("● "),
+                        SetForegroundColor(DIM),
+                        Print(if session.alive { "alive" } else { "exited" }),
+                        SetForegroundColor(MUTED),
+                        Print(format!("  ·  {} ago", age(session.created))),
+                        ResetColor
+                    )?;
+                }
+                row += 2;
+                for (label, value) in [
+                    ("cwd", short_cwd(&session.cwd)),
+                    ("cmd", session.cmd.clone()),
+                    ("since", format!("{} ago", age(session.created))),
+                    ("id", session.id.to_string()),
+                ] {
+                    if row >= last {
+                        break;
+                    }
+                    draw_field(out, x, row, label, &value, cw)?;
+                    row += 1;
+                }
             }
         }
         Ok(())
     }
 
-    fn draw_tagline(&self, out: &mut impl Write, x: u16, y: u16, width: usize) -> Result<()> {
-        let total = 2 + TAGLINE.chars().count() + 2;
-        let sx = x + ((width.saturating_sub(total)) / 2) as u16;
-        queue!(
-            out,
-            MoveTo(sx, y),
-            SetForegroundColor(YELLOW),
-            Print("☽ "),
-            ResetColor
-        )?;
-        print_gradient(out, TAGLINE, false)?;
-        queue!(out, SetForegroundColor(YELLOW), Print(" ☾"), ResetColor)?;
-        Ok(())
-    }
-
-    fn draw_compact_banner(
-        &self,
-        out: &mut impl Write,
-        x: u16,
-        y: u16,
-        width: usize,
-    ) -> Result<()> {
-        let show_tag = width >= 40;
-        let total = 2
-            + 5
-            + 2
-            + if show_tag {
-                2 + TAGLINE.chars().count()
-            } else {
-                0
-            };
-        let sx = x + ((width.saturating_sub(total)) / 2) as u16;
-        queue!(
-            out,
-            MoveTo(sx, y),
-            SetForegroundColor(YELLOW),
-            Print("☽ "),
-            ResetColor
-        )?;
-        print_gradient(out, "cygnus", false)?;
-        queue!(out, SetForegroundColor(YELLOW), Print(" ☾"), ResetColor)?;
-        if show_tag {
-            queue!(out, Print("  "))?;
-            print_gradient(out, TAGLINE, false)?;
-        }
-        Ok(())
-    }
-
-    fn draw_list_card(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
-        draw_card(out, x, y, w, h)?;
-        let cw = (w - 4) as usize;
-        if cw == 0 {
-            return Ok(());
-        }
-        let cx = x + 2;
-        queue!(out, MoveTo(cx, y + 1))?;
-        print_gradient(out, "SESSIONS", true)?;
-        let count = self.sessions.len().to_string();
-        queue!(
-            out,
-            MoveTo(cx + (cw.saturating_sub(count.len())) as u16, y + 1),
-            SetForegroundColor(mark_color(3)),
-            Print(&count),
-            ResetColor
-        )?;
-
+    fn draw_list(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        let x = x + 1;
+        let cw = w.saturating_sub(2) as usize;
         let flat = self.flat();
-        if flat.is_empty() {
+        let count = flat.len();
+        draw_pane_title(out, x, y, cw, "SESSIONS", &count.to_string())?;
+        if count == 0 {
             queue!(
                 out,
-                MoveTo(cx, y + 2),
+                MoveTo(x, y + 1),
                 SetForegroundColor(DIM),
-                Print(clip("no sessions — press a to open one", cw)),
+                Print(clip("no sessions — press a", cw)),
                 ResetColor
             )?;
             return Ok(());
         }
-
-        let body = (h - 3) as usize;
-        let count = flat.len();
+        let body = (h as usize).saturating_sub(1);
         let scrolling = count > body;
-        let cap = body.saturating_sub(usize::from(scrolling) * 2).max(1);
+        let cap = body.saturating_sub(if scrolling { 2 } else { 0 }).max(1);
         let half = cap / 2;
         let start = if count <= cap {
             0
@@ -1413,38 +1329,40 @@ impl Tui {
         let above = start;
         let below = count - end;
         let index_w = count.to_string().len();
-
-        let mut row_y = y + 2;
-        if above > 0 {
+        let mut row = y + 1;
+        if above > 0 && (row as usize) < y as usize + h as usize {
             queue!(
                 out,
-                MoveTo(cx, row_y),
+                MoveTo(x, row),
                 SetForegroundColor(MUTED),
-                Print(clip(&format!("  ↑ {above} above"), cw)),
+                Print(clip(&format!("↑ {above} above"), cw)),
                 ResetColor
             )?;
-            row_y += 1;
+            row += 1;
         }
         for idx in start..end {
-            self.draw_entry_row(out, cx, row_y, cw, index_w, idx, &flat[idx])?;
-            row_y += 1;
+            if (row as usize) >= y as usize + h as usize {
+                break;
+            }
+            self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
+            row += 1;
         }
-        if below > 0 {
+        if below > 0 && (row as usize) < y as usize + h as usize {
             queue!(
                 out,
-                MoveTo(cx, row_y),
+                MoveTo(x, row),
                 SetForegroundColor(MUTED),
-                Print(clip(&format!("  ↓ {below} below"), cw)),
+                Print(clip(&format!("↓ {below} below"), cw)),
                 ResetColor
             )?;
         }
         Ok(())
     }
 
-    fn draw_entry_row(
+    fn draw_row(
         &self,
         out: &mut impl Write,
-        cx: u16,
+        x: u16,
         y: u16,
         cw: usize,
         index_w: usize,
@@ -1452,6 +1370,15 @@ impl Tui {
         entry: &FlatEntry,
     ) -> Result<()> {
         let active = idx == self.selected;
+        if active {
+            queue!(
+                out,
+                MoveTo(x, y),
+                SetBackgroundColor(SEL_BG),
+                Print(" ".repeat(cw)),
+                MoveTo(x, y)
+            )?;
+        }
         let cursor = if active {
             if self.move_mode {
                 "↕ "
@@ -1463,37 +1390,32 @@ impl Tui {
         };
         queue!(
             out,
-            MoveTo(cx, y),
-            SetForegroundColor(if active { PURPLE } else { MUTED }),
+            SetForegroundColor(if active { ACCENT } else { MUTED }),
             Print(cursor),
-            ResetColor,
-            MoveTo(cx + 2, y),
             SetForegroundColor(DIM),
-            Print(format!("{:>width$} ", idx + 1, width = index_w)),
-            ResetColor
+            Print(format!("{:>width$} ", idx + 1, width = index_w))
         )?;
-        let glyph_x = cx + (2 + index_w + 1) as u16;
+        let glyph_x = x + (2 + index_w + 1) as u16;
         let renaming = active && self.rename_path.as_deref() == Some(entry.path.as_slice());
         match entry.kind {
             FlatKind::Group => {
-                let Some(item) = tree::at(&self.items, &entry.path) else {
+                let Some((name, collapsed, children)) =
+                    tree::at(&self.items, &entry.path).and_then(tree::group)
+                else {
+                    queue!(out, ResetColor)?;
                     return Ok(());
                 };
-                let Some((name, collapsed, children)) = tree::group(item) else {
-                    return Ok(());
-                };
-                let count_text = children.len().to_string();
-                let count_w = count_text.chars().count();
                 queue!(
                     out,
                     MoveTo(glyph_x, y),
                     SetForegroundColor(MUTED),
-                    Print(if collapsed { "▸ " } else { "▾ " }),
-                    ResetColor
+                    Print(if collapsed { "▸ " } else { "▾ " })
                 )?;
                 let name_x = glyph_x + 2;
+                let count_text = children.len().to_string();
+                let count_w = count_text.chars().count();
                 let name_w = cw
-                    .saturating_sub((name_x - cx) as usize + count_w + 1)
+                    .saturating_sub((name_x - x) as usize + count_w + 1)
                     .max(4);
                 let label = if renaming {
                     format!("{}▌", self.rename.as_deref().unwrap_or(""))
@@ -1503,15 +1425,13 @@ impl Tui {
                 queue!(
                     out,
                     MoveTo(name_x, y),
-                    SetForegroundColor(PURPLE),
+                    SetForegroundColor(ACCENT),
                     SetAttribute(Attribute::Bold),
                     Print(clip(&label, name_w)),
                     SetAttribute(Attribute::Reset),
-                    ResetColor,
-                    MoveTo(cx + (cw.saturating_sub(count_w)) as u16, y),
+                    MoveTo(x + (cw.saturating_sub(count_w)) as u16, y),
                     SetForegroundColor(MUTED),
-                    Print(&count_text),
-                    ResetColor
+                    Print(&count_text)
                 )?;
             }
             FlatKind::Slot(id) => {
@@ -1521,8 +1441,7 @@ impl Tui {
                     out,
                     MoveTo(glyph_x, y),
                     SetForegroundColor(if alive { ALIVE } else { RED }),
-                    Print("● "),
-                    ResetColor
+                    Print("● ")
                 )?;
                 let mut name_x = glyph_x + 2;
                 if entry.indent > 0 {
@@ -1530,16 +1449,15 @@ impl Tui {
                         out,
                         MoveTo(name_x, y),
                         SetForegroundColor(MUTED),
-                        Print("└ "),
-                        ResetColor
+                        Print("└ ")
                     )?;
                     name_x += 2;
                 }
-                let age_text = session.map(|session| age(session.created)).unwrap_or_default();
+                let age_text = session
+                    .map(|session| age(session.created))
+                    .unwrap_or_default();
                 let age_w = age_text.chars().count();
-                let name_w = cw
-                    .saturating_sub((name_x - cx) as usize + age_w + 1)
-                    .max(4);
+                let name_w = cw.saturating_sub((name_x - x) as usize + age_w + 1).max(4);
                 let color = session_color(self.session_index(id).unwrap_or(idx));
                 let name = session.map(|session| session.name.as_str()).unwrap_or("?");
                 let label = if renaming {
@@ -1547,165 +1465,83 @@ impl Tui {
                 } else {
                     name.to_string()
                 };
-                queue!(out, MoveTo(name_x, y), SetForegroundColor(color))?;
-                if active {
-                    queue!(out, SetAttribute(Attribute::Bold))?;
-                }
-                queue!(out, Print(clip(&label, name_w)))?;
-                if active {
-                    queue!(out, SetAttribute(Attribute::Reset))?;
-                }
-                queue!(out, ResetColor)?;
+                queue!(
+                    out,
+                    MoveTo(name_x, y),
+                    SetForegroundColor(color),
+                    SetAttribute(if active {
+                        Attribute::Bold
+                    } else {
+                        Attribute::Reset
+                    }),
+                    Print(clip(&label, name_w)),
+                    SetAttribute(Attribute::Reset)
+                )?;
                 if !age_text.is_empty() {
                     queue!(
                         out,
-                        MoveTo(cx + (cw.saturating_sub(age_w)) as u16, y),
+                        MoveTo(x + (cw.saturating_sub(age_w)) as u16, y),
                         SetForegroundColor(MUTED),
-                        Print(&age_text),
-                        ResetColor
+                        Print(&age_text)
                     )?;
                 }
             }
         }
+        queue!(out, ResetColor)?;
         Ok(())
     }
 
-    fn draw_info_card(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
-        draw_card(out, x, y, w, h)?;
-        let flat = self.flat();
-        let Some(entry) = flat.get(self.selected) else {
+    fn draw_preview(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        let x = x + 1;
+        let cw = w.saturating_sub(2) as usize;
+        let body = (h as usize).saturating_sub(1);
+        let Some(entry) = self.focused() else {
+            draw_pane_title(out, x, y, cw, "PREVIEW", "")?;
             return Ok(());
         };
-        let cw = (w - 4) as usize;
-        if cw == 0 {
-            return Ok(());
-        }
-        let cx = x + 2;
-        let (title, right, right_color, color, fields): (
-            String,
-            String,
-            Color,
-            Color,
-            Vec<(&str, String)>,
-        ) = match entry.kind {
-            FlatKind::Slot(id) => {
-                let Some(session) = self.session_for(id) else {
-                    return Ok(());
-                };
-                (
-                    session.name.clone(),
-                    if session.alive { "● alive" } else { "● exited" }.to_string(),
-                    if session.alive { ALIVE } else { RED },
-                    session_color(self.session_index(id).unwrap_or(self.selected)),
-                    vec![
-                        ("cwd", short_cwd(&session.cwd)),
-                        ("cmd", session.cmd.clone()),
-                        ("since", format!("{} ago", age(session.created))),
-                    ],
-                )
-            }
-            FlatKind::Group => {
-                let Some((name, collapsed, children)) =
-                    tree::at(&self.items, &entry.path).and_then(tree::group)
-                else {
-                    return Ok(());
-                };
-                let count = children.len();
-                (
-                    name.to_string(),
-                    format!("{count} session{}", if count == 1 { "" } else { "s" }),
-                    MUTED,
-                    PURPLE,
-                    vec![
-                        ("slots", count.to_string()),
-                        (
-                            "state",
-                            if collapsed { "collapsed" } else { "expanded" }.to_string(),
-                        ),
-                    ],
-                )
-            }
-        };
-        let name_w = cw.saturating_sub(right.chars().count() + 2).max(4);
-        queue!(
-            out,
-            MoveTo(cx, y + 1),
-            SetForegroundColor(color),
-            SetAttribute(Attribute::Bold),
-            Print(clip(&title, name_w)),
-            SetAttribute(Attribute::Reset),
-            ResetColor
-        )?;
-        queue!(
-            out,
-            MoveTo(
-                cx + (cw.saturating_sub(right.chars().count())) as u16,
-                y + 1
-            ),
-            SetForegroundColor(right_color),
-            Print(&right),
-            ResetColor
-        )?;
-
-        for (i, (label, value)) in fields.iter().enumerate() {
-            let fy = y + 3 + i as u16;
-            queue!(
-                out,
-                MoveTo(cx, fy),
-                SetForegroundColor(DIM),
-                Print(format!("{label:<6}")),
-                ResetColor,
-                SetForegroundColor(if i + 1 == fields.len() {
-                    MUTED
-                } else {
-                    Color::Reset
-                }),
-                Print(clip(value, cw.saturating_sub(6))),
-                ResetColor
-            )?;
-        }
-        Ok(())
-    }
-
-    fn draw_preview_card(
-        &self,
-        out: &mut impl Write,
-        x: u16,
-        y: u16,
-        w: u16,
-        h: u16,
-    ) -> Result<()> {
-        draw_card(out, x, y, w, h)?;
-        let cw = (w - 4) as usize;
-        if cw == 0 {
-            return Ok(());
-        }
-        let cx = x + 2;
-        queue!(
-            out,
-            MoveTo(cx, y + 1),
-            SetForegroundColor(DIM),
-            SetAttribute(Attribute::Bold),
-            Print("▍ preview"),
-            SetAttribute(Attribute::Reset),
-            ResetColor
-        )?;
-        let flat = self.flat();
-        let Some(entry) = flat.get(self.selected) else {
-            return Ok(());
-        };
-        let body = (h - 3) as usize;
         match entry.kind {
             FlatKind::Slot(id) => {
                 let Some(session) = self.session_for(id) else {
                     return Ok(());
                 };
-                let empty = if session.alive {
-                    "no output yet"
+                let lines = &session.preview;
+                let shown = lines.len().min(body);
+                let start = lines.len().saturating_sub(shown);
+                let label = if lines.is_empty() {
+                    String::new()
+                } else if lines.len() <= body {
+                    format!("{} lines", lines.len())
                 } else {
-                    "session ended"
+                    format!("{}–{}", start + 1, lines.len())
                 };
-                draw_preview_lines(out, cx, y, cw, body, &session.preview, Some(empty))?;
+                draw_pane_title(out, x, y, cw, "PREVIEW", &label)?;
+                if lines.is_empty() {
+                    queue!(
+                        out,
+                        MoveTo(x, y + 1),
+                        SetForegroundColor(DIM),
+                        Print(clip(
+                            if session.alive {
+                                "no output yet"
+                            } else {
+                                "session ended"
+                            },
+                            cw
+                        )),
+                        ResetColor
+                    )?;
+                } else {
+                    for (i, line) in lines[start..].iter().enumerate() {
+                        let text = if line.is_empty() { " " } else { line.as_str() };
+                        queue!(
+                            out,
+                            MoveTo(x, y + 1 + i as u16),
+                            SetForegroundColor(DIM),
+                            Print(clip(text, cw)),
+                            ResetColor
+                        )?;
+                    }
+                }
             }
             FlatKind::Group => {
                 let Some((_, _, children)) =
@@ -1713,35 +1549,51 @@ impl Tui {
                 else {
                     return Ok(());
                 };
+                let label = format!("{} sessions", children.len());
+                draw_pane_title(out, x, y, cw, "PREVIEW", &label)?;
                 if children.is_empty() {
-                    draw_preview_lines(out, cx, y, cw, body, &[], Some("empty group"))?;
-                } else {
-                    let lines: Vec<String> = children
-                        .iter()
-                        .filter_map(|child| match child {
-                            Item::Slot { id } => Some(
-                                self.session_for(*id)
-                                    .map(|session| session.name.clone())
-                                    .unwrap_or_else(|| format!("#{id}")),
-                            ),
-                            Item::Group { .. } => None,
-                        })
-                        .collect();
-                    draw_preview_lines(out, cx, y, cw, body, &lines, None)?;
+                    queue!(
+                        out,
+                        MoveTo(x, y + 1),
+                        SetForegroundColor(DIM),
+                        Print("empty group"),
+                        ResetColor
+                    )?;
+                }
+                for (i, child) in children.iter().enumerate() {
+                    if i >= body {
+                        break;
+                    }
+                    if let Item::Slot { id } = child {
+                        let name = self
+                            .session_for(*id)
+                            .map(|session| session.name.as_str())
+                            .unwrap_or("?");
+                        queue!(
+                            out,
+                            MoveTo(x, y + 1 + i as u16),
+                            SetForegroundColor(session_color(*id as usize)),
+                            Print(clip(name, cw)),
+                            ResetColor
+                        )?;
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn draw_status(&self, out: &mut impl Write, x: u16, y: u16, width: usize) -> Result<()> {
+    fn draw_status_bar(&self, out: &mut impl Write, y: u16, width: usize) -> Result<()> {
+        queue!(
+            out,
+            MoveTo(0, y),
+            SetBackgroundColor(BAR_BG),
+            Print(" ".repeat(width))
+        )?;
         let total = self.sessions.len();
         let mut groups = Vec::new();
         collect_group_names(&self.items, &mut groups);
-        let mut summary = format!(
-            "{total} session{}",
-            if total == 1 { "" } else { "s" }
-        );
+        let mut summary = format!("{total} session{}", if total == 1 { "" } else { "s" });
         if !groups.is_empty() {
             summary.push_str(&format!(
                 " · {} group{}",
@@ -1749,32 +1601,36 @@ impl Tui {
                 if groups.len() == 1 { "" } else { "s" }
             ));
         }
-        queue!(
-            out,
-            MoveTo(
-                x + (width.saturating_sub(summary.chars().count())) as u16,
-                y
-            ),
-            SetForegroundColor(MUTED),
-            Print(&summary),
-            ResetColor
-        )?;
+        let summary_w = summary.chars().count();
+        let room = width.saturating_sub(summary_w + 3);
         let left = if self.move_mode {
             "↕ move mode · ↑↓ reorder · esc done".to_string()
         } else if self.rename.is_some() {
-            "rename · ↵ save · esc cancel".to_string()
-        } else {
+            "rename · ↵ apply · esc cancel".to_string()
+        } else if !self.status.is_empty() {
             self.status.clone()
+        } else if HELP_FULL.chars().count() <= room {
+            HELP_FULL.to_string()
+        } else {
+            HELP_SHORT.to_string()
         };
-        if !left.is_empty() {
-            let room = width.saturating_sub(summary.chars().count() + 2);
+        queue!(out, MoveTo(1, y), SetBackgroundColor(BAR_BG))?;
+        if left == HELP_FULL || left == HELP_SHORT {
+            draw_bar_hints(out, 1, y, room, &left)?;
+        } else {
+            queue!(out, SetForegroundColor(ACCENT), Print(clip(&left, room)))?;
+        }
+        if summary_w + 1 <= width {
             queue!(
                 out,
-                MoveTo(x, y),
-                SetForegroundColor(DIM),
-                Print(clip(&left, room)),
+                MoveTo((width - summary_w - 1) as u16, y),
+                SetBackgroundColor(BAR_BG),
+                SetForegroundColor(MUTED),
+                Print(&summary),
                 ResetColor
             )?;
+        } else {
+            queue!(out, ResetColor)?;
         }
         Ok(())
     }

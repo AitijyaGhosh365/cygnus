@@ -9,7 +9,9 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Item {
-    Slot { id: u64 },
+    Slot {
+        id: u64,
+    },
     Group {
         name: String,
         #[serde(default)]
@@ -42,7 +44,9 @@ pub fn flatten(items: &[Item]) -> Vec<FlatEntry> {
                 kind: FlatKind::Slot(*id),
             }),
             Item::Group {
-                collapsed, children, ..
+                collapsed,
+                children,
+                ..
             } => {
                 out.push(FlatEntry {
                     path: vec![i],
