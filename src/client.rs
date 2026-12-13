@@ -887,9 +887,17 @@ fn pane_layout(width: usize, preview: bool) -> (usize, usize, usize) {
     let show_preview = preview && width >= 52;
     let gaps = (if show_details { 1 } else { 0 } + if show_preview { 1 } else { 0 }) * gap;
     let content = width.saturating_sub(gaps);
-    let details_w = if show_details { content * 25 / 100 } else { 0 };
-    let live_w = if show_preview { content * 50 / 100 } else { 0 };
-    let list_w = content.saturating_sub(details_w + live_w);
+    let details_w = if show_details { 20 } else { 0 };
+    let live_w = if show_preview {
+        content.saturating_sub(details_w + 30).max(1)
+    } else {
+        0
+    };
+    let list_w = if show_preview {
+        30
+    } else {
+        content.saturating_sub(details_w)
+    };
     (details_w, list_w, live_w)
 }
 
@@ -1559,8 +1567,7 @@ impl Tui {
             if (row as usize) >= y as usize + h as usize {
                 break;
             }
-            self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
-            row += 1;
+            row += self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
         }
         if below > 0 && (row as usize) < y as usize + h as usize {
             queue!(
@@ -1583,18 +1590,29 @@ impl Tui {
         index_w: usize,
         idx: usize,
         entry: &FlatEntry,
-    ) -> Result<()> {
+    ) -> Result<u16> {
         let active = idx == self.selected;
+        let inset = usize::from(active && cw >= 3);
+        let base_x = x + inset as u16;
+        let base_y = if active { y + 1 } else { y };
+        let base_w = cw.saturating_sub(2 * inset);
+
         if active {
+            let inner = base_w.saturating_sub(2);
             queue!(
                 out,
-                MoveTo(x, y),
-                SetBackgroundColor(SEL_BG),
-                Print(" ".repeat(cw)),
-                MoveTo(x, y)
+                MoveTo(base_x, y),
+                SetForegroundColor(ON_ACCENT),
+                SetBackgroundColor(ACCENT),
+                Print("╭"),
+                Print(" ".repeat(inner)),
+                Print("╮"),
+                MoveTo(base_x, base_y),
+                Print(" ".repeat(base_w)),
+                MoveTo(base_x, base_y)
             )?;
         } else {
-            queue!(out, MoveTo(x, y))?;
+            queue!(out, MoveTo(base_x, base_y))?;
         }
         let cursor = if active {
             if self.move_mode {
@@ -1607,12 +1625,12 @@ impl Tui {
         };
         queue!(
             out,
-            SetForegroundColor(if active { ACCENT } else { MUTED }),
+            SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
             Print(cursor),
-            SetForegroundColor(DIM),
+            SetForegroundColor(if active { ON_ACCENT } else { DIM }),
             Print(format!("{:>width$} ", idx + 1, width = index_w))
         )?;
-        let glyph_x = x + (2 + index_w + 1) as u16;
+        let glyph_x = base_x + (2 + index_w + 1) as u16;
         let renaming = active && self.rename_path.as_deref() == Some(entry.path.as_slice());
         match entry.kind {
             FlatKind::Group => {
@@ -1620,19 +1638,19 @@ impl Tui {
                     tree::at(&self.items, &entry.path).and_then(tree::group)
                 else {
                     queue!(out, ResetColor)?;
-                    return Ok(());
+                    return Ok(if active { 3 } else { 1 });
                 };
                 queue!(
                     out,
-                    MoveTo(glyph_x, y),
-                    SetForegroundColor(MUTED),
+                    MoveTo(glyph_x, base_y),
+                    SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
                     Print(if collapsed { "▸ " } else { "▾ " })
                 )?;
                 let name_x = glyph_x + 2;
                 let count_text = children.len().to_string();
                 let count_w = count_text.chars().count();
-                let name_w = cw
-                    .saturating_sub((name_x - x) as usize + count_w + 1)
+                let name_w = base_w
+                    .saturating_sub((name_x - base_x) as usize + count_w + 1)
                     .max(4);
                 let label = if renaming {
                     format!("{}▌", self.rename.as_deref().unwrap_or(""))
@@ -1641,13 +1659,13 @@ impl Tui {
                 };
                 queue!(
                     out,
-                    MoveTo(name_x, y),
-                    SetForegroundColor(ACCENT),
+                    MoveTo(name_x, base_y),
+                    SetForegroundColor(if active { ON_ACCENT } else { ACCENT }),
                     SetAttribute(Attribute::Bold),
                     Print(clip(&label, name_w)),
                     SetAttribute(Attribute::Reset),
-                    MoveTo(x + (cw.saturating_sub(count_w)) as u16, y),
-                    SetForegroundColor(MUTED),
+                    MoveTo(base_x + (base_w.saturating_sub(count_w)) as u16, base_y),
+                    SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
                     Print(&count_text)
                 )?;
             }
@@ -1658,8 +1676,8 @@ impl Tui {
                 if entry.indent > 0 {
                     queue!(
                         out,
-                        MoveTo(name_x, y),
-                        SetForegroundColor(MUTED),
+                        MoveTo(name_x, base_y),
+                        SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
                         Print("└ ")
                     )?;
                     name_x += 2;
@@ -1668,8 +1686,12 @@ impl Tui {
                     .map(|session| age(session.created))
                     .unwrap_or_default();
                 let age_w = age_text.chars().count();
-                let name_w = cw.saturating_sub((name_x - x) as usize + age_w + 1).max(4);
-                let color = if alive {
+                let name_w = base_w
+                    .saturating_sub((name_x - base_x) as usize + age_w + 1)
+                    .max(4);
+                let color = if active {
+                    ON_ACCENT
+                } else if alive {
                     session_color(self.session_index(id).unwrap_or(idx))
                 } else {
                     MUTED
@@ -1682,7 +1704,7 @@ impl Tui {
                 };
                 queue!(
                     out,
-                    MoveTo(name_x, y),
+                    MoveTo(name_x, base_y),
                     SetForegroundColor(color),
                     SetAttribute(if active {
                         Attribute::Bold
@@ -1695,15 +1717,27 @@ impl Tui {
                 if !age_text.is_empty() {
                     queue!(
                         out,
-                        MoveTo(x + (cw.saturating_sub(age_w)) as u16, y),
-                        SetForegroundColor(MUTED),
+                        MoveTo(base_x + (base_w.saturating_sub(age_w)) as u16, base_y),
+                        SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
                         Print(&age_text)
                     )?;
                 }
             }
         }
+        if active {
+            let inner = base_w.saturating_sub(2);
+            queue!(
+                out,
+                MoveTo(base_x, y + 2),
+                SetForegroundColor(ON_ACCENT),
+                SetBackgroundColor(ACCENT),
+                Print("╰"),
+                Print(" ".repeat(inner)),
+                Print("╯")
+            )?;
+        }
         queue!(out, ResetColor)?;
-        Ok(())
+        Ok(if active { 3 } else { 1 })
     }
 
     fn draw_preview(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
@@ -1923,34 +1957,52 @@ impl Tui {
                 if groups.len() == 1 { "" } else { "s" }
             ));
         }
-        let summary_w = summary.chars().count();
-        let room = width.saturating_sub(summary_w + 3);
-        let left = if self.focus {
-            "esc / ctrl-] back to list".to_string()
+        let flat = self.flat();
+        let count = flat.len();
+        let pos_text = format!("{}/{}", self.selected + 1, count);
+        let right_w = pos_text.chars().count() + 2 + summary.chars().count() + 1;
+
+        let mut cx = 1usize;
+        queue!(
+            out,
+            MoveTo(cx as u16, y),
+            SetBackgroundColor(ACCENT),
+            SetForegroundColor(ON_ACCENT),
+            SetAttribute(Attribute::Bold),
+            Print(" NORM "),
+            SetAttribute(Attribute::Reset),
+            SetBackgroundColor(BAR_BG)
+        )?;
+        cx += 6 + 2;
+
+        let room = width.saturating_sub(cx + right_w + 1);
+        let hint = if self.focus {
+            "esc / ctrl-] back to list"
         } else if self.move_mode {
-            "↕ move mode  ↑↓ reorder  esc done".to_string()
+            "↑↓ reorder  esc done"
         } else if self.rename.is_some() {
-            "rename  ↵ apply  esc cancel".to_string()
+            "↵ apply  esc cancel"
         } else if !self.status.is_empty() {
-            self.status.clone()
+            self.status.as_str()
         } else if HELP_FULL.chars().count() <= room {
-            HELP_FULL.to_string()
+            HELP_FULL
         } else {
-            HELP_SHORT.to_string()
+            HELP_SHORT
         };
-        queue!(out, MoveTo(1, y), SetBackgroundColor(BAR_BG))?;
-        if left == HELP_FULL || left == HELP_SHORT {
-            draw_bar_hints(out, 1, y, room, &left)?;
-        } else {
-            queue!(out, SetForegroundColor(ACCENT), Print(clip(&left, room)))?;
-        }
-        if summary_w + 1 <= width {
+        let hint = clip(hint, room);
+        draw_bar_hints(out, cx as u16, y, room, &hint)?;
+
+        if right_w + 1 <= width {
+            let pos_x = width.saturating_sub(right_w + 1);
             queue!(
                 out,
-                MoveTo((width - summary_w - 1) as u16, y),
+                MoveTo(pos_x as u16, y),
+                SetBackgroundColor(SEL_BG),
+                SetForegroundColor(ACCENT),
+                Print(&format!(" {pos_text} ")),
                 SetBackgroundColor(BAR_BG),
                 SetForegroundColor(MUTED),
-                Print(&summary),
+                Print(&format!(" {summary}")),
                 ResetColor
             )?;
         } else {
