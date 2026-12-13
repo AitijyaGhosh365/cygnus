@@ -26,11 +26,6 @@ const PURPLE: Color = Color::Rgb {
     g: 132,
     b: 252,
 };
-const RED: Color = Color::Rgb {
-    r: 239,
-    g: 68,
-    b: 68,
-};
 const DIM: Color = Color::Rgb {
     r: 107,
     g: 114,
@@ -61,12 +56,6 @@ const MUTED: Color = Color::Rgb {
     g: 85,
     b: 99,
 };
-const ALIVE: Color = Color::Rgb {
-    r: 16,
-    g: 185,
-    b: 129,
-};
-
 const DETACH: u8 = 0x1d; // Ctrl-]
 
 struct Client {
@@ -775,25 +764,6 @@ fn draw_pane_title(
     Ok(())
 }
 
-fn draw_field(
-    out: &mut impl Write,
-    x: u16,
-    y: u16,
-    label: &str,
-    value: &str,
-    width: usize,
-) -> Result<()> {
-    queue!(
-        out,
-        MoveTo(x, y),
-        SetForegroundColor(DIM),
-        Print(format!("{label:<7}")),
-        SetForegroundColor(Color::Reset),
-        Print(clip(value, width.saturating_sub(8)))
-    )?;
-    Ok(())
-}
-
 fn draw_bar_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str) -> Result<()> {
     let mut used = 0usize;
     let mut first = true;
@@ -846,15 +816,6 @@ const SESSION_RGB: [(u8, u8, u8); 8] = [
 const HELP_FULL: &str = "↑↓ nav  1–9 jump  ↵ open  a add  g group  r rename  m move  x del  q quit";
 const HELP_SHORT: &str = "↑↓  1–9  ↵  a  g  r  m  x  q";
 
-fn short_cwd(path: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    if !home.is_empty() && path.starts_with(&home) {
-        format!("~{}", &path[home.len()..])
-    } else {
-        path.to_string()
-    }
-}
-
 #[derive(Default, Serialize, Deserialize)]
 struct UiState {
     #[serde(default)]
@@ -881,24 +842,22 @@ fn load_items() -> Vec<Item> {
         .unwrap_or_default()
 }
 
-fn pane_layout(width: usize, preview: bool) -> (usize, usize, usize) {
+fn pane_layout(width: usize, preview: bool) -> (usize, usize) {
     let gap = 2usize;
-    let show_details = preview && width >= 74;
     let show_preview = preview && width >= 52;
-    let gaps = (if show_details { 1 } else { 0 } + if show_preview { 1 } else { 0 }) * gap;
+    let gaps = if show_preview { gap } else { 0 };
     let content = width.saturating_sub(gaps);
-    let details_w = if show_details { 20 } else { 0 };
+    let list_w = if show_preview {
+        content * 25 / 100
+    } else {
+        content
+    };
     let live_w = if show_preview {
-        content.saturating_sub(details_w + 30).max(1)
+        content.saturating_sub(list_w)
     } else {
         0
     };
-    let list_w = if show_preview {
-        30
-    } else {
-        content.saturating_sub(details_w)
-    };
-    (details_w, list_w, live_w)
+    (list_w.max(1), live_w)
 }
 
 fn draw_live_cells(
@@ -1348,34 +1307,15 @@ impl Tui {
 
         let content_h = height.saturating_sub(1);
         let gap = 2usize;
-        let (details_w, list_w, live_w) = pane_layout(width, preview);
-        let list_start = if details_w > 0 { details_w + gap } else { 0 };
-        let live_x = if live_w > 0 {
-            list_start + list_w + gap
-        } else {
-            0
-        };
+        let (list_w, live_w) = pane_layout(width, preview);
+        let live_x = if live_w > 0 { list_w + gap } else { 0 };
 
-        if details_w > 0 {
-            self.draw_details(out, 0, 0, details_w as u16, content_h as u16)?;
-        }
-        self.draw_list(out, list_start as u16, 0, list_w as u16, content_h as u16)?;
+        self.draw_list(out, 0, 0, list_w as u16, content_h as u16)?;
         if live_w > 0 {
             self.draw_live(out, live_x as u16, 0, live_w as u16, content_h as u16)?;
         }
 
-        // yazi-style vertical separators between the panes
-        if details_w > 0 {
-            let boundary = (list_start - 1) as u16;
-            for row in 0..content_h {
-                queue!(
-                    out,
-                    MoveTo(boundary, row as u16),
-                    SetForegroundColor(ACCENT),
-                    Print("\u{2502}")
-                )?;
-            }
-        }
+        // yazi-style vertical separator between the panes
         if live_w > 0 {
             let boundary = (live_x - 1) as u16;
             for row in 0..content_h {
@@ -1390,128 +1330,6 @@ impl Tui {
 
         self.draw_status_bar(out, (height - 1) as u16, width)?;
         out.flush()?;
-        Ok(())
-    }
-
-    fn draw_details(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
-        let x = x + 1;
-        let cw = w.saturating_sub(2) as usize;
-        draw_pane_title(out, x, y, cw, "DETAILS", "")?;
-        let Some(entry) = self.focused() else {
-            return Ok(());
-        };
-        let mut row = y + 1;
-        let last = y + h.saturating_sub(1);
-        match entry.kind {
-            FlatKind::Group => {
-                let Some((name, collapsed, children)) =
-                    tree::at(&self.items, &entry.path).and_then(tree::group)
-                else {
-                    return Ok(());
-                };
-                queue!(
-                    out,
-                    MoveTo(x, row),
-                    SetForegroundColor(ACCENT),
-                    SetAttribute(Attribute::Bold),
-                    Print(clip(name, cw)),
-                    SetAttribute(Attribute::Reset),
-                    ResetColor
-                )?;
-                row += 1;
-                if row < last {
-                    queue!(
-                        out,
-                        MoveTo(x, row),
-                        SetForegroundColor(DIM),
-                        Print(clip(
-                            &format!(
-                                "{} sessions · {}",
-                                children.len(),
-                                if collapsed { "collapsed" } else { "expanded" }
-                            ),
-                            cw
-                        )),
-                        ResetColor
-                    )?;
-                }
-                row += 2;
-                if row < last {
-                    draw_field(
-                        out,
-                        x,
-                        row,
-                        "state",
-                        if collapsed { "collapsed" } else { "expanded" },
-                        cw,
-                    )?;
-                    row += 1;
-                }
-                if row < last {
-                    draw_field(out, x, row, "slots", &children.len().to_string(), cw)?;
-                }
-                row += 2;
-                for child in children {
-                    if row >= last {
-                        break;
-                    }
-                    if let Item::Slot { id } = child {
-                        let label = self
-                            .session_for(*id)
-                            .map(|session| session.name.as_str())
-                            .unwrap_or("?");
-                        queue!(
-                            out,
-                            MoveTo(x, row),
-                            SetForegroundColor(MUTED),
-                            Print("└ "),
-                            SetForegroundColor(session_color(*id as usize)),
-                            Print(clip(label, cw.saturating_sub(2))),
-                            ResetColor
-                        )?;
-                        row += 1;
-                    }
-                }
-            }
-            FlatKind::Slot(id) => {
-                let Some(session) = self.session_for(id) else {
-                    return Ok(());
-                };
-                queue!(
-                    out,
-                    MoveTo(x, row),
-                    SetForegroundColor(session_color(self.session_index(id).unwrap_or(0))),
-                    SetAttribute(Attribute::Bold),
-                    Print(clip(&session.name, cw)),
-                    SetAttribute(Attribute::Reset),
-                    ResetColor
-                )?;
-                row += 1;
-                if row < last {
-                    queue!(
-                        out,
-                        MoveTo(x, row),
-                        SetForegroundColor(if session.alive { ALIVE } else { RED }),
-                        Print(if session.alive { "alive" } else { "exited" }),
-                        SetForegroundColor(MUTED),
-                        Print(format!(" · {} ago", age(session.created))),
-                        ResetColor
-                    )?;
-                }
-                row += 2;
-                for (label, value) in [
-                    ("cwd", short_cwd(&session.cwd)),
-                    ("cmd", session.cmd.clone()),
-                    ("since", format!("{} ago", age(session.created))),
-                ] {
-                    if row >= last {
-                        break;
-                    }
-                    draw_field(out, x, row, label, &value, cw)?;
-                    row += 1;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -2024,7 +1842,7 @@ pub fn run_tui() -> Result<()> {
         let mut last_refresh = Instant::now() - Duration::from_secs(10);
         loop {
             let (cols, rows) = terminal::size()?;
-            let (_, _, live_w) = pane_layout((cols as usize).max(24), true);
+            let (_, live_w) = pane_layout((cols as usize).max(24), true);
             tui.ensure_live(
                 live_w.saturating_sub(2) as u16,
                 rows.saturating_sub(2) as u16,
