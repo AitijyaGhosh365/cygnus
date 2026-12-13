@@ -1017,6 +1017,7 @@ struct Tui {
     rename: Option<String>,
     rename_path: Option<Vec<usize>>,
     rename_fresh: bool,
+    rename_cursor: usize,
     live: Option<Live>,
     focus: bool,
     goto: Option<String>,
@@ -1054,6 +1055,7 @@ impl Tui {
             rename: None,
             rename_path: None,
             rename_fresh: false,
+            rename_cursor: 0,
             live: None,
             focus: false,
             goto: None,
@@ -1347,14 +1349,17 @@ impl Tui {
     }
 
     fn handle(&mut self, key: KeyEvent) -> Result<Flow> {
-        if let Some(buffer) = self.rename.as_mut() {
+        if self.rename.is_some() {
+            let text = self.rename.as_deref().unwrap_or("").to_string();
+            let mut buf: Vec<char> = text.chars().collect();
+            let mut cur = self.rename_cursor.min(buf.len());
             match key.code {
                 KeyCode::Esc => {
                     self.rename = None;
                     self.rename_path = None;
                 }
                 KeyCode::Enter => {
-                    let name = buffer.trim().to_string();
+                    let name = buf.iter().collect::<String>().trim().to_string();
                     let path = self.rename_path.clone();
                     self.rename = None;
                     self.rename_path = None;
@@ -1364,23 +1369,59 @@ impl Tui {
                 }
                 KeyCode::Backspace => {
                     if self.rename_fresh {
-                        buffer.clear();
                         self.rename_fresh = false;
-                    } else {
-                        buffer.pop();
+                        buf.clear();
+                        cur = 0;
+                    } else if cur > 0 {
+                        buf.remove(cur - 1);
+                        cur -= 1;
                     }
+                }
+                KeyCode::Delete => {
+                    self.rename_fresh = false;
+                    if cur < buf.len() {
+                        buf.remove(cur);
+                    }
+                }
+                KeyCode::Left => {
+                    if self.rename_fresh {
+                        self.rename_fresh = false;
+                        cur = 0;
+                    } else {
+                        cur = cur.saturating_sub(1);
+                    }
+                }
+                KeyCode::Right => {
+                    if self.rename_fresh {
+                        self.rename_fresh = false;
+                        cur = buf.len();
+                    } else {
+                        cur = (cur + 1).min(buf.len());
+                    }
+                }
+                KeyCode::Home => {
+                    self.rename_fresh = false;
+                    cur = 0;
+                }
+                KeyCode::End => {
+                    self.rename_fresh = false;
+                    cur = buf.len();
                 }
                 KeyCode::Char(ch) => {
                     if !key.modifiers.contains(KeyModifiers::CONTROL) {
                         if self.rename_fresh {
-                            buffer.clear();
                             self.rename_fresh = false;
+                            buf.clear();
+                            cur = 0;
                         }
-                        buffer.push(ch);
+                        buf.insert(cur, ch);
+                        cur += 1;
                     }
                 }
                 _ => {}
             }
+            self.rename = Some(buf.into_iter().collect());
+            self.rename_cursor = cur;
             return Ok(Flow::Continue);
         }
 
@@ -1509,6 +1550,7 @@ impl Tui {
                     self.rename = Some(label);
                     self.rename_path = Some(entry.path);
                     self.rename_fresh = true;
+                    self.rename_cursor = 0;
                 }
             }
             KeyCode::Char('m') => self.move_mode = true,
@@ -1657,6 +1699,27 @@ impl Tui {
         Ok(())
     }
 
+    fn rename_label(&self) -> String {
+        let text = self.rename.as_deref().unwrap_or("");
+        if self.rename_fresh {
+            format!("{text}▌")
+        } else {
+            let len = text.chars().count();
+            let cur = self.rename_cursor.min(len);
+            let mut out = String::new();
+            for (i, ch) in text.chars().enumerate() {
+                if i == cur {
+                    out.push('▌');
+                }
+                out.push(ch);
+            }
+            if cur >= len {
+                out.push('▌');
+            }
+            out
+        }
+    }
+
     fn draw_row(
         &self,
         out: &mut impl Write,
@@ -1724,7 +1787,7 @@ impl Tui {
                     .saturating_sub((name_x - x) as usize + count_w + 1)
                     .max(4);
                 let label = if renaming {
-                    format!("{}▌", self.rename.as_deref().unwrap_or(""))
+                    self.rename_label()
                 } else {
                     name.to_string()
                 };
@@ -1759,7 +1822,7 @@ impl Tui {
                 let name_w = cw.saturating_sub((name_x - x) as usize + age_w + 1).max(4);
                 let name = session.map(|session| session.name.as_str()).unwrap_or("?");
                 let label = if renaming {
-                    format!("{}▌", self.rename.as_deref().unwrap_or(""))
+                    self.rename_label()
                 } else {
                     name.to_string()
                 };
