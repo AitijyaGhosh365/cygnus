@@ -686,16 +686,16 @@ fn draw_bar_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str
     let mut used = 0usize;
     let mut first = true;
     queue!(out, MoveTo(x, y))?;
-    for part in text.split(" · ") {
+    for part in text.split("  ") {
         if used >= width {
             break;
         }
         if !first {
-            if used + 3 > width {
+            if used + 2 > width {
                 break;
             }
-            queue!(out, SetForegroundColor(MUTED), Print(" · "))?;
-            used += 3;
+            queue!(out, SetForegroundColor(MUTED), Print("  "))?;
+            used += 2;
         }
         first = false;
         let (key, rest) = match part.find(' ') {
@@ -731,9 +731,8 @@ const SESSION_RGB: [(u8, u8, u8); 8] = [
     (244, 114, 182),
 ];
 
-const HELP_FULL: &str =
-    "↑↓ nav · 1–9 jump · ↵ open · a add · g group · r rename · m move · x delete · q quit";
-const HELP_SHORT: &str = "↑↓ · 1–9 · ↵ · a · g · r · m · x · q";
+const HELP_FULL: &str = "↑↓ nav  1–9 jump  ↵ open  a add  g group  r rename  m move  x del  q quit";
+const HELP_SHORT: &str = "↑↓  1–9  ↵  a  g  r  m  x  q";
 
 fn short_cwd(path: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1147,6 +1146,32 @@ impl Tui {
         if preview_w > 0 {
             self.draw_preview(out, x as u16, 0, preview_w as u16, content_h as u16)?;
         }
+
+        // yazi-style vertical separators between the panes
+        let list_start = if details_w > 0 { details_w + gap } else { 0 };
+        if details_w > 0 {
+            let boundary = (list_start - 1) as u16;
+            for row in 0..content_h {
+                queue!(
+                    out,
+                    MoveTo(boundary, row as u16),
+                    SetForegroundColor(MUTED),
+                    Print("\u{2502}")
+                )?;
+            }
+        }
+        if preview_w > 0 {
+            let boundary = (list_start + list_w + gap - 1) as u16;
+            for row in 0..content_h {
+                queue!(
+                    out,
+                    MoveTo(boundary, row as u16),
+                    SetForegroundColor(MUTED),
+                    Print("\u{2502}")
+                )?;
+            }
+        }
+
         self.draw_status_bar(out, (height - 1) as u16, width)?;
         out.flush()?;
         Ok(())
@@ -1251,11 +1276,9 @@ impl Tui {
                         out,
                         MoveTo(x, row),
                         SetForegroundColor(if session.alive { ALIVE } else { RED }),
-                        Print("● "),
-                        SetForegroundColor(DIM),
                         Print(if session.alive { "alive" } else { "exited" }),
                         SetForegroundColor(MUTED),
-                        Print(format!("  ·  {} ago", age(session.created))),
+                        Print(format!(" · {} ago", age(session.created))),
                         ResetColor
                     )?;
                 }
@@ -1264,7 +1287,6 @@ impl Tui {
                     ("cwd", short_cwd(&session.cwd)),
                     ("cmd", session.cmd.clone()),
                     ("since", format!("{} ago", age(session.created))),
-                    ("id", session.id.to_string()),
                 ] {
                     if row >= last {
                         break;
@@ -1421,13 +1443,7 @@ impl Tui {
             FlatKind::Slot(id) => {
                 let session = self.session_for(id);
                 let alive = session.map(|session| session.alive).unwrap_or(false);
-                queue!(
-                    out,
-                    MoveTo(glyph_x, y),
-                    SetForegroundColor(if alive { ALIVE } else { RED }),
-                    Print("● ")
-                )?;
-                let mut name_x = glyph_x + 2;
+                let mut name_x = glyph_x;
                 if entry.indent > 0 {
                     queue!(
                         out,
@@ -1442,7 +1458,11 @@ impl Tui {
                     .unwrap_or_default();
                 let age_w = age_text.chars().count();
                 let name_w = cw.saturating_sub((name_x - x) as usize + age_w + 1).max(4);
-                let color = session_color(self.session_index(id).unwrap_or(idx));
+                let color = if alive {
+                    session_color(self.session_index(id).unwrap_or(idx))
+                } else {
+                    MUTED
+                };
                 let name = session.map(|session| session.name.as_str()).unwrap_or("?");
                 let label = if renaming {
                     format!("{}▌", self.rename.as_deref().unwrap_or(""))
@@ -1588,9 +1608,9 @@ impl Tui {
         let summary_w = summary.chars().count();
         let room = width.saturating_sub(summary_w + 3);
         let left = if self.move_mode {
-            "↕ move mode · ↑↓ reorder · esc done".to_string()
+            "↕ move mode  ↑↓ reorder  esc done".to_string()
         } else if self.rename.is_some() {
-            "rename · ↵ apply · esc cancel".to_string()
+            "rename  ↵ apply  esc cancel".to_string()
         } else if !self.status.is_empty() {
             self.status.clone()
         } else if HELP_FULL.chars().count() <= room {
