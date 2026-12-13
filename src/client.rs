@@ -41,6 +41,11 @@ const ACCENT: Color = Color::Rgb {
     g: 180,
     b: 254,
 };
+const ON_ACCENT: Color = Color::Rgb {
+    r: 26,
+    g: 22,
+    b: 35,
+};
 const SEL_BG: Color = Color::Rgb {
     r: 42,
     g: 36,
@@ -769,6 +774,84 @@ fn load_items() -> Vec<Item> {
         .unwrap_or_default()
 }
 
+fn pane_layout(width: usize, preview: bool) -> (usize, usize, usize) {
+    let gap = 2usize;
+    let show_details = preview && width >= 74;
+    let show_preview = preview && width >= 52;
+    let gaps = (if show_details { 1 } else { 0 } + if show_preview { 1 } else { 0 }) * gap;
+    let content = width.saturating_sub(gaps);
+    let details_w = if show_details { content * 25 / 100 } else { 0 };
+    let live_w = if show_preview { content * 50 / 100 } else { 0 };
+    let list_w = content.saturating_sub(details_w + live_w);
+    (details_w, list_w, live_w)
+}
+
+fn draw_live_cells(
+    out: &mut impl Write,
+    screen: &vt100::Screen,
+    x: u16,
+    y: u16,
+    w: usize,
+    h: usize,
+    show_cursor: bool,
+) -> Result<()> {
+    for row in 0..h {
+        for col in 0..w {
+            let Some(cell) = screen.cell(row as u16, col as u16) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let mut fg = term_color(cell.fgcolor());
+            let mut bg = term_color(cell.bgcolor());
+            if cell.inverse() {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            queue!(
+                out,
+                MoveTo(x + col as u16, y + row as u16),
+                SetForegroundColor(fg),
+                SetBackgroundColor(bg)
+            )?;
+            if cell.bold() {
+                queue!(out, SetAttribute(Attribute::Bold))?;
+            }
+            if cell.italic() {
+                queue!(out, SetAttribute(Attribute::Italic))?;
+            }
+            if cell.underline() {
+                queue!(out, SetAttribute(Attribute::Underlined))?;
+            }
+            let text = cell.contents();
+            queue!(
+                out,
+                Print(if text.is_empty() { " " } else { text }),
+                SetAttribute(Attribute::Reset)
+            )?;
+        }
+    }
+    if show_cursor && !screen.hide_cursor() {
+        let (cr, cc) = screen.cursor_position();
+        if (cr as usize) < h && (cc as usize) < w {
+            if let Some(cell) = screen.cell(cr, cc) {
+                let fg = term_color(cell.bgcolor());
+                let bg = term_color(cell.fgcolor());
+                let text = cell.contents();
+                queue!(
+                    out,
+                    MoveTo(x + cc, y + cr),
+                    SetForegroundColor(fg),
+                    SetBackgroundColor(bg),
+                    Print(if text.is_empty() { " " } else { text }),
+                    SetAttribute(Attribute::Reset)
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Tui {
     client: Client,
     sessions: Vec<SessionInfo>,
@@ -779,6 +862,17 @@ struct Tui {
     rename: Option<String>,
     rename_path: Option<Vec<usize>>,
     rename_fresh: bool,
+    live: Option<Live>,
+    focus: bool,
+}
+
+struct Live {
+    id: u64,
+    client: Client,
+    parser: vt100::Parser,
+    scanner: Scanner,
+    cols: u16,
+    rows: u16,
 }
 
 enum Flow {
@@ -800,6 +894,8 @@ impl Tui {
             rename: None,
             rename_path: None,
             rename_fresh: false,
+            live: None,
+            focus: false,
         };
         if tui.sync_tree() {
             tui.save();
@@ -1001,7 +1097,10 @@ impl Tui {
                         self.select_path(&entry.path);
                     }
                     FlatKind::Slot(id) => {
-                        if let Some(session) = self.session_for(id).cloned() {
+                        if self.live.is_some() {
+                            self.focus = true;
+                            self.status = String::new();
+                        } else if let Some(session) = self.session_for(id).cloned() {
                             let mut client = Client::connect()?;
                             let result = attach_popup(&mut client, &*self, &session);
                             drop(client);
@@ -1128,27 +1227,23 @@ impl Tui {
 
         let content_h = height.saturating_sub(1);
         let gap = 2usize;
-        let show_details = preview && width >= 74;
-        let show_preview = preview && width >= 52;
-        let gaps = (if show_details { 1 } else { 0 } + if show_preview { 1 } else { 0 }) * gap;
-        let content = width.saturating_sub(gaps);
-        let details_w = if show_details { content * 25 / 100 } else { 0 };
-        let preview_w = if show_preview { content * 50 / 100 } else { 0 };
-        let list_w = content.saturating_sub(details_w + preview_w);
+        let (details_w, list_w, live_w) = pane_layout(width, preview);
+        let list_start = if details_w > 0 { details_w + gap } else { 0 };
+        let live_x = if live_w > 0 {
+            list_start + list_w + gap
+        } else {
+            0
+        };
 
-        let mut x = 0usize;
         if details_w > 0 {
-            self.draw_details(out, x as u16, 0, details_w as u16, content_h as u16)?;
-            x += details_w + gap;
+            self.draw_details(out, 0, 0, details_w as u16, content_h as u16)?;
         }
-        self.draw_list(out, x as u16, 0, list_w as u16, content_h as u16)?;
-        x += list_w + gap;
-        if preview_w > 0 {
-            self.draw_preview(out, x as u16, 0, preview_w as u16, content_h as u16)?;
+        self.draw_list(out, list_start as u16, 0, list_w as u16, content_h as u16)?;
+        if live_w > 0 {
+            self.draw_live(out, live_x as u16, 0, live_w as u16, content_h as u16)?;
         }
 
         // yazi-style vertical separators between the panes
-        let list_start = if details_w > 0 { details_w + gap } else { 0 };
         if details_w > 0 {
             let boundary = (list_start - 1) as u16;
             for row in 0..content_h {
@@ -1160,8 +1255,8 @@ impl Tui {
                 )?;
             }
         }
-        if preview_w > 0 {
-            let boundary = (list_start + list_w + gap - 1) as u16;
+        if live_w > 0 {
+            let boundary = (live_x - 1) as u16;
             for row in 0..content_h {
                 queue!(
                     out,
@@ -1587,6 +1682,113 @@ impl Tui {
         Ok(())
     }
 
+    fn ensure_live(&mut self, cols: u16, rows: u16) -> Result<()> {
+        if cols < 4 || rows < 4 {
+            if let Some(mut live) = self.live.take() {
+                let _ = write_json(&mut live.client.stream, &Req::Detach);
+            }
+            return Ok(());
+        }
+        let target = match self.focused() {
+            Some(entry) => match entry.kind {
+                FlatKind::Slot(id)
+                    if self
+                        .session_for(id)
+                        .map(|session| session.alive)
+                        .unwrap_or(false) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        if target.is_none() {
+            if let Some(mut live) = self.live.take() {
+                let _ = write_json(&mut live.client.stream, &Req::Detach);
+            }
+            return Ok(());
+        }
+        let target = target.unwrap();
+        if let Some(live) = self.live.as_mut() {
+            if live.id == target {
+                if live.cols == cols && live.rows == rows {
+                    return Ok(());
+                }
+                write_json(&mut live.client.stream, &Req::Resize { cols, rows })?;
+                live.parser = vt100::Parser::new(nz(rows), nz(cols), 0);
+                live.cols = cols;
+                live.rows = rows;
+                return Ok(());
+            }
+        }
+        if let Some(mut live) = self.live.take() {
+            let _ = write_json(&mut live.client.stream, &Req::Detach);
+        }
+        let mut client = Client::connect()?;
+        match client.request(&Req::Attach {
+            id: target,
+            cols,
+            rows,
+        })? {
+            Resp::Ok => {}
+            Resp::Error(err) => bail!(err),
+            _ => bail!("attach failed"),
+        }
+        self.live = Some(Live {
+            id: target,
+            client,
+            parser: vt100::Parser::new(nz(rows), nz(cols), 0),
+            scanner: Scanner::new(),
+            cols,
+            rows,
+        });
+        Ok(())
+    }
+
+    fn draw_live(&self, out: &mut impl Write, outer_x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        let x = outer_x + 1;
+        let cw = w.saturating_sub(2) as usize;
+        let body = (h as usize).saturating_sub(1);
+        let Some(entry) = self.focused() else {
+            draw_pane_title(out, x, y, cw, "LIVE", "")?;
+            return Ok(());
+        };
+        match entry.kind {
+            FlatKind::Slot(id) => {
+                let Some(session) = self.session_for(id) else {
+                    return Ok(());
+                };
+                if let Some(live) = &self.live {
+                    let meta = format!("{}×{}", live.cols, live.rows);
+                    if self.focus {
+                        queue!(
+                            out,
+                            MoveTo(x, y),
+                            SetBackgroundColor(ACCENT),
+                            Print(" ".repeat(cw)),
+                            MoveTo(x, y),
+                            SetForegroundColor(ON_ACCENT),
+                            SetAttribute(Attribute::Bold),
+                            Print(clip(&format!("▶ {}", session.name), cw)),
+                            SetAttribute(Attribute::Reset),
+                            MoveTo(x + (cw.saturating_sub(meta.chars().count())) as u16, y),
+                            Print(&meta),
+                            ResetColor
+                        )?;
+                    } else {
+                        draw_pane_title(out, x, y, cw, &session.name, &meta)?;
+                    }
+                    draw_live_cells(out, live.parser.screen(), x, y + 1, cw, body, self.focus)?;
+                } else {
+                    self.draw_preview(out, outer_x, y, w, h)?;
+                }
+            }
+            FlatKind::Group => self.draw_preview(out, outer_x, y, w, h)?,
+        }
+        Ok(())
+    }
+
     fn draw_status_bar(&self, out: &mut impl Write, y: u16, width: usize) -> Result<()> {
         queue!(
             out,
@@ -1607,7 +1809,9 @@ impl Tui {
         }
         let summary_w = summary.chars().count();
         let room = width.saturating_sub(summary_w + 3);
-        let left = if self.move_mode {
+        let left = if self.focus {
+            "esc / ctrl-] back to list".to_string()
+        } else if self.move_mode {
             "↕ move mode  ↑↓ reorder  esc done".to_string()
         } else if self.rename.is_some() {
             "rename  ↵ apply  esc cancel".to_string()
@@ -1643,28 +1847,105 @@ impl Tui {
 pub fn run_tui() -> Result<()> {
     ensure_daemon()?;
     terminal::enable_raw_mode()?;
-    let mut out = std::io::stdout();
+    let mut out = std::io::BufWriter::new(std::io::stdout());
     execute!(out, EnterAlternateScreen, Hide)?;
     let result = (|| -> Result<()> {
         let mut tui = Tui::new()?;
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 4096];
+        let mut last_refresh = Instant::now() - Duration::from_secs(10);
         loop {
-            tui.draw(&mut out, true)?;
-            if event::poll(Duration::from_millis(400))? {
-                match event::read()? {
-                    Event::Key(key) => {
-                        if let Flow::Quit = tui.handle(key)? {
+            let (cols, rows) = terminal::size()?;
+            let (_, _, live_w) = pane_layout((cols as usize).max(24), true);
+            tui.ensure_live(
+                live_w.saturating_sub(2) as u16,
+                rows.saturating_sub(2) as u16,
+            )?;
+
+            // stream the session's screen into the right pane
+            if let Some(live) = tui.live.as_mut() {
+                let fd = live.client.stream.as_raw_fd();
+                let mut closed = false;
+                loop {
+                    let mut fds = [libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    }];
+                    if unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) } <= 0 {
+                        break;
+                    }
+                    match read_frame(&mut live.client.reader) {
+                        Ok((TAG_DATA, payload)) => {
+                            live.parser.process(&payload);
+                            let cursor = live.parser.screen().cursor_position();
+                            let replies = live.scanner.scan(&payload, cursor);
+                            if !replies.is_empty() {
+                                write_frame(&mut live.client.stream, TAG_DATA, &replies)?;
+                            }
+                        }
+                        _ => {
+                            closed = true;
                             break;
                         }
                     }
-                    _ => {}
+                }
+                if closed {
+                    tui.live = None;
+                }
+            }
+
+            if tui.focus {
+                let mut fds = [libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                if unsafe { libc::poll(fds.as_mut_ptr(), 1, 20) } > 0
+                    && fds[0].revents & libc::POLLIN != 0
+                {
+                    let n = stdin.read(&mut buf)?;
+                    if n == 0 {
+                        tui.focus = false;
+                    } else {
+                        let mut data = Vec::with_capacity(n);
+                        let mut leave = n == 1 && buf[0] == 0x1b;
+                        for &byte in &buf[..n] {
+                            if byte == DETACH {
+                                leave = true;
+                            } else {
+                                data.push(byte);
+                            }
+                        }
+                        if !data.is_empty() {
+                            if let Some(live) = tui.live.as_mut() {
+                                write_frame(&mut live.client.stream, TAG_DATA, &data)?;
+                            }
+                        }
+                        if leave {
+                            tui.focus = false;
+                        }
+                    }
                 }
             } else {
-                tui.refresh()?;
+                if event::poll(Duration::from_millis(20))? {
+                    if let Event::Key(key) = event::read()? {
+                        if let Flow::Quit = tui.handle(key)? {
+                            return Ok(());
+                        }
+                    }
+                }
+                if last_refresh.elapsed() >= Duration::from_secs(1) {
+                    tui.refresh()?;
+                    last_refresh = Instant::now();
+                }
             }
+
+            tui.draw(&mut out, true)?;
+            std::thread::sleep(Duration::from_millis(15));
         }
-        Ok(())
     })();
-    execute!(out, Show, LeaveAlternateScreen)?;
+    let _ = execute!(out, Show, LeaveAlternateScreen);
     terminal::disable_raw_mode()?;
     result
 }

@@ -6,7 +6,8 @@ reattach to — with no tmux, no prefix keys, and no 500 ms Escape delay.
 Sessions live in a tiny background daemon (spawned automatically) that owns
 their ptys **and their terminal screen state**. The `cygnus` client shows a live
 preview of each session in a yazi-style three-pane layout (details, sessions,
-preview); `↵` opens it in a floating popup over the list,
+live terminal). The right pane is a live stream of the focused session; `↵`
+focuses it (your typing goes there), `Esc`/`Ctrl-]` returns to the list.
 `Esc` or `Ctrl-]` closes the popup instantly and leaves the shell running. Reopening
 replays the screen, so you never land on a blank terminal. `cygnus attach <name>`
 gives the same session as a full-screen terminal.
@@ -62,7 +63,7 @@ reboot) ends them.
 | list | `x` | delete session or group (a group must be empty) |
 | list | `z` | collapse all groups |
 | list | `q` | quit (sessions keep running) |
-| popup | `Esc` / `Ctrl-]` | close (instant; the session keeps running) |
+| live pane | `Esc` / `Ctrl-]` | back to the list |
 | popup (vim, less) | `Ctrl-]` | close; `Esc` goes to the program |
 
 `Esc` closes the popup while the session is on its normal screen. Full-screen
