@@ -1426,23 +1426,12 @@ impl Tui {
         } else {
             queue!(out, MoveTo(x, y))?;
         }
-        let cursor = if active {
-            if self.move_mode {
-                "↕ "
-            } else {
-                "▶ "
-            }
-        } else {
-            "  "
-        };
         queue!(
             out,
-            SetForegroundColor(if active { ACCENT } else { MUTED }),
-            Print(cursor),
             SetForegroundColor(DIM),
             Print(format!("{:>width$} ", idx + 1, width = index_w))
         )?;
-        let glyph_x = x + (2 + index_w + 1) as u16;
+        let glyph_x = x + (index_w + 1) as u16;
         let renaming = active && self.rename_path.as_deref() == Some(entry.path.as_slice());
         match entry.kind {
             FlatKind::Group => {
