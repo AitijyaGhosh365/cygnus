@@ -2037,7 +2037,13 @@ impl Tui {
         let flat = self.flat();
         let count = flat.len();
         let pos_text = format!("{}/{}", self.selected + 1, count);
-        let right_w = pos_text.chars().count() + 2 + summary.chars().count() + 1;
+        let status_txt = if self.status.is_empty() {
+            String::new()
+        } else {
+            format!(" {} ", clip(&self.status, 28))
+        };
+        let right_w =
+            status_txt.chars().count() + pos_text.chars().count() + 2 + summary.chars().count() + 1;
 
         let mut cx = 1usize;
         queue!(
@@ -2064,8 +2070,6 @@ impl Tui {
                 "↑↓ reorder  esc done"
             } else if self.rename.is_some() {
                 "↵ apply  esc cancel"
-            } else if !self.status.is_empty() {
-                self.status.as_str()
             } else if HELP_FULL.chars().count() <= room {
                 HELP_FULL
             } else {
@@ -2076,7 +2080,17 @@ impl Tui {
         draw_bar_hints(out, cx as u16, y, room, &hint)?;
 
         if right_w + 1 <= width {
-            let pos_x = width.saturating_sub(right_w + 1);
+            let mut pos_x = width.saturating_sub(right_w + 1);
+            if !status_txt.is_empty() {
+                queue!(
+                    out,
+                    MoveTo(pos_x as u16, y),
+                    SetBackgroundColor(BAR_BG),
+                    SetForegroundColor(ACCENT),
+                    Print(&status_txt)
+                )?;
+                pos_x += status_txt.chars().count();
+            }
             queue!(
                 out,
                 MoveTo(pos_x as u16, y),
