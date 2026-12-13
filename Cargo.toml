@@ -2,7 +2,7 @@
 name = "cygnus"
 version = "0.1.0"
 edition = "2021"
-description = "A small terminal session dock: persistent shells, instant popup-style attach"
+description = "A tiny terminal session dock: persistent shells with a live terminal pane"
 license = "MIT"
 
 [[bin]]
