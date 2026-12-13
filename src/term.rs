@@ -52,7 +52,7 @@ impl vte::Perform for Responder {
                     self.push(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
                 }
             }
-            'q' if intermediates.contains(&b'>') => self.push(b"\x1bP>|berth 0.1.0\x1b\\"),
+            'q' if intermediates.contains(&b'>') => self.push(b"\x1bP>|cygnus 0.1.0\x1b\\"),
             'u' if intermediates.contains(&b'?') => self.push(b"\x1b[?0u"),
             _ => {}
         }

@@ -56,6 +56,16 @@ const YELLOW: Color = Color::Rgb {
     g: 226,
     b: 115,
 };
+const SESSION_RGB: [(u8, u8, u8); 8] = [
+    (192, 132, 252),
+    (129, 140, 248),
+    (56, 189, 248),
+    (45, 212, 191),
+    (163, 230, 53),
+    (219, 226, 115),
+    (251, 146, 60),
+    (244, 114, 182),
+];
 const MARK_RGB: [(u8, u8, u8); 4] = [
     (192, 132, 252),
     (129, 140, 248),
@@ -74,7 +84,7 @@ impl Client {
     fn connect() -> Result<Self> {
         ensure_daemon()?;
         let stream = UnixStream::connect(socket_path())
-            .context("connect to berth daemon (is it running?)")?;
+            .context("connect to cygnus daemon (is it running?)")?;
         let reader = stream.try_clone()?;
         Ok(Self { stream, reader })
     }
@@ -117,14 +127,14 @@ fn ensure_daemon() -> Result<()> {
             Ok(())
         });
     }
-    command.spawn().context("start berth daemon")?;
+    command.spawn().context("start cygnus daemon")?;
     for _ in 0..80 {
         if UnixStream::connect(&path).is_ok() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    bail!("berth daemon did not start")
+    bail!("cygnus daemon did not start")
 }
 
 fn age(created: u64) -> String {
@@ -294,6 +304,7 @@ fn draw_popup_chrome(
     w: u16,
     h: u16,
     title: &str,
+    title_color: Color,
     cols: u16,
     rows: u16,
 ) -> Result<()> {
@@ -343,7 +354,7 @@ fn draw_popup_chrome(
     queue!(
         out,
         MoveTo(x + 2, y),
-        SetForegroundColor(PURPLE),
+        SetForegroundColor(title_color),
         SetAttribute(Attribute::Bold),
         Print(format!(" {label} ")),
         SetAttribute(Attribute::Reset),
@@ -509,7 +520,13 @@ fn attach_popup(client: &mut Client, tui: &Tui, session: &SessionInfo) -> Result
         if dirty && last_draw.elapsed() >= Duration::from_millis(15) {
             if full {
                 tui.draw(&mut out, false)?;
-                draw_popup_chrome(&mut out, x, y, w, h, &session.name, cols, rows)?;
+                let title_color = tui
+                    .sessions
+                    .iter()
+                    .position(|s| s.id == session.id)
+                    .map(session_color)
+                    .unwrap_or(PURPLE);
+                draw_popup_chrome(&mut out, x, y, w, h, &session.name, title_color, cols, rows)?;
                 full = false;
             }
             draw_popup_cells(&mut out, parser.screen(), x, y, w, h)?;
@@ -598,6 +615,11 @@ fn clip(text: &str, width: usize) -> String {
         used += 1;
     }
     out
+}
+
+fn session_color(index: usize) -> Color {
+    let (r, g, b) = SESSION_RGB[index % SESSION_RGB.len()];
+    Color::Rgb { r, g, b }
 }
 
 fn mark_color(index: usize) -> Color {
@@ -891,9 +913,9 @@ impl Tui {
         let x0 = pad as u16;
         let y0 = pad as u16;
 
-        let big_banner = height >= 21 && inner_w >= 32;
+        let big_banner = height >= 21 && inner_w >= 37;
         let banner_rows = if big_banner {
-            4
+            5
         } else if inner_h >= 8 {
             2
         } else {
@@ -907,7 +929,7 @@ impl Tui {
         if banner_rows > 0 {
             if big_banner {
                 self.draw_wordmark(out, x0, y as u16, inner_w)?;
-                self.draw_tagline(out, x0, (y + 2) as u16, inner_w)?;
+                self.draw_tagline(out, x0, (y + 3) as u16, inner_w)?;
             } else {
                 self.draw_compact_banner(out, x0, y as u16, inner_w)?;
             }
@@ -964,7 +986,11 @@ impl Tui {
     }
 
     fn draw_wordmark(&self, out: &mut impl Write, x: u16, y: u16, width: usize) -> Result<()> {
-        const MARK: [&str; 2] = ["█▀▀▄ █▀▀▀ █▀▀▄ ▀▀█▀▀ █   █", "█▄▄▀ █▄▄▄ █▄▀▄   █   █▄▄▄█"];
+        const MARK: [&str; 3] = [
+            "▄▀▀▀▀ █   █ ▄▀▀▀▀ █   █ █   █ ▄▀▀▀▀",
+            "█      ▀▀▀  █  ▀▀ █▄  █ █   █ ▀▀▀▄ ",
+            "▀▀▀▀▀   █   ▀▀▀▀▀ █ ▀▄█ ▀▀▀▀▀ ▀▀▀▀▀",
+        ];
         let w = MARK[0].chars().count();
         let sx = x + ((width.saturating_sub(w)) / 2) as u16;
         for (row, line) in MARK.iter().enumerate() {
@@ -1028,7 +1054,7 @@ impl Tui {
             Print("☽ "),
             ResetColor
         )?;
-        print_gradient(out, "berth", false)?;
+        print_gradient(out, "cygnus", false)?;
         queue!(out, SetForegroundColor(YELLOW), Print(" ☾"), ResetColor)?;
         if show_tag {
             queue!(out, Print("  "))?;
@@ -1149,25 +1175,33 @@ impl Tui {
         )?;
 
         let name_x = dot_x + 2;
+        let color = session_color(idx);
         if active && self.rename.is_some() {
             let buffer = self.rename.clone().unwrap_or_default();
             queue!(
                 out,
                 MoveTo(name_x, y),
-                SetForegroundColor(ACTIVE),
+                SetForegroundColor(color),
                 SetAttribute(Attribute::Bold),
                 Print(clip(&format!("{buffer}▌"), name_w)),
                 SetAttribute(Attribute::Reset),
                 ResetColor
             )?;
         } else if active {
-            queue!(out, MoveTo(name_x, y))?;
-            print_gradient(out, &clip(&session.name, name_w), true)?;
+            queue!(
+                out,
+                MoveTo(name_x, y),
+                SetForegroundColor(color),
+                SetAttribute(Attribute::Bold),
+                Print(clip(&session.name, name_w)),
+                SetAttribute(Attribute::Reset),
+                ResetColor
+            )?;
         } else {
             queue!(
                 out,
                 MoveTo(name_x, y),
-                SetForegroundColor(mark_color(idx)),
+                SetForegroundColor(color),
                 Print(clip(&session.name, name_w)),
                 ResetColor
             )?;
@@ -1203,7 +1237,7 @@ impl Tui {
         queue!(
             out,
             MoveTo(cx, y + 1),
-            SetForegroundColor(ACTIVE),
+            SetForegroundColor(session_color(self.selected)),
             SetAttribute(Attribute::Bold),
             Print(clip(&session.name, name_w)),
             SetAttribute(Attribute::Reset),
@@ -1405,7 +1439,7 @@ pub fn list_cli() -> Result<()> {
 }
 
 pub fn attach_cli(name: Option<&str>) -> Result<()> {
-    let name = name.context("usage: berth attach <name>")?;
+    let name = name.context("usage: cygnus attach <name>")?;
     let mut client = Client::connect()?;
     let session = find_by_name(&mut client, name)?;
     terminal::enable_raw_mode()?;
@@ -1440,12 +1474,12 @@ pub fn new_cli(name: Option<&str>) -> Result<()> {
 pub fn stop_cli() -> Result<()> {
     let mut client = Client::connect()?;
     let _ = client.request(&Req::Shutdown);
-    println!("stopped berth daemon");
+    println!("stopped cygnus daemon");
     Ok(())
 }
 
 pub fn kill_cli(name: Option<&str>) -> Result<()> {
-    let name = name.context("usage: berth kill <name>")?;
+    let name = name.context("usage: cygnus kill <name>")?;
     let mut client = Client::connect()?;
     let session = find_by_name(&mut client, name)?;
     client.request(&Req::Kill { id: session.id })?;

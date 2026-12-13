@@ -1,21 +1,22 @@
-# berth
+# cygnus
 
 **A small terminal session dock.** Persistent shells you can detach from and
 reattach to — with no tmux, no prefix keys, and no 500 ms Escape delay.
 
 Sessions live in a tiny background daemon (spawned automatically) that owns
-their ptys **and their terminal screen state**. The `berth` client shows a live
+their ptys **and their terminal screen state**. The `cygnus` client shows a live
 preview of each session; `↵` opens it in a floating popup over the list,
 `Esc` or `Ctrl-]` closes the popup instantly and leaves the shell running. Reopening
-replays the screen, so you never land on a blank terminal. `berth attach <name>`
+replays the screen, so you never land on a blank terminal. `cygnus attach <name>`
 gives the same session as a full-screen terminal.
 
 ```
-                    █▀▀▄ █▀▀▀ █▀▀▄ ▀▀█▀▀ █   █
-                    █▄▄▀ █▄▄▄ █▄▀▄   █   █▄▄▄█
-                 ☽ persistent terminal sessions ☾
+                 ▄▀▀▀▀ █   █ ▄▀▀▀▀ █   █ █   █ ▄▀▀▀▀
+                 █      ▀▀▀  █  ▀▀ █▄  █ █   █ ▀▀▀▄
+                 ▀▀▀▀▀   █   ▀▀▀▀▀ █ ▀▄█ ▀▀▀▀▀ ▀▀▀▀▀
+                  ☽ persistent terminal sessions ☾
 
-        ↑↓ nav · ↵ open · a new · r rename · x kill · q quit
+         ↑↓ nav · ↵ open · a new · r rename · x kill · q quit
  ╭─ SESSIONS ──────────────────────╮  ╭─ api ──────────── ● alive ─╮
  │ ▶ 1 ● api                   12m │  │ cwd   ~/Projects/api      │
  │   2 ● logs                   3s │  │ cmd   /usr/bin/fish       │
@@ -31,7 +32,7 @@ gives the same session as a full-screen terminal.
 
 ```bash
 cargo build --release
-# binary: target/release/berth
+# binary: target/release/cygnus
 ```
 
 Requires Rust (stable) and a Unix system (Linux/macOS).
@@ -39,16 +40,16 @@ Requires Rust (stable) and a Unix system (Linux/macOS).
 ## Use
 
 ```bash
-berth                 # open the session list
-berth new api         # create a named session
-berth ls              # list sessions
-berth attach api      # attach directly to a session
-berth kill api        # kill a session
-berth stop            # stop the daemon (kills all its sessions)
+cygnus                 # open the session list
+cygnus new api         # create a named session
+cygnus ls              # list sessions
+cygnus attach api      # attach directly to a session
+cygnus kill api        # kill a session
+cygnus stop            # stop the daemon (kills all its sessions)
 ```
 
 The daemon starts on first use. Sessions survive client exit — quit the list
-with `q`, come back later, and they're still running. `berth stop` (or a
+with `q`, come back later, and they're still running. `cygnus stop` (or a
 reboot) ends them.
 
 ### Keys
@@ -72,15 +73,15 @@ bytes — no tmux-style Escape timeout.
 ## How it works
 
 ```
-berth (client)  ──unix socket──  berth --daemon
+cygnus (client)  ──unix socket──  cygnus --daemon
                                  ├── session 1: pty + shell
                                  ├── session 2: pty + shell
                                  └── ...
 ```
 
-- One binary. `berth --daemon` runs the server; the client auto-spawns it
+- One binary. `cygnus --daemon` runs the server; the client auto-spawns it
   detached (`setsid`, stdio on `/dev/null`) and talks to it over
-  `$XDG_RUNTIME_DIR/berth.sock` (or `/tmp/berth-$UID.sock`).
+  `$XDG_RUNTIME_DIR/cygnus.sock` (or `/tmp/cygnus-$UID.sock`).
 - Each session owns a pty and a shell, plus a `vt100` screen model. The daemon
   always drains the pty, even with no client attached, so a chatty program
   never blocks — and output produced while detached is parsed into the screen
@@ -92,7 +93,7 @@ berth (client)  ──unix socket──  berth --daemon
 - Opening a session draws the daemon's screen (styles + cursor) inside a
   centered popup over the list; a local `vt100` parser keeps it current, keys
   go to the pty, and the popup client answers the session's queries itself.
-  The full-screen `berth attach` relies on the real terminal for those.
+  The full-screen `cygnus attach` relies on the real terminal for those.
 - The session list asks the daemon for each screen's last lines, so the preview
   pane is live without a second connection.
 - The list is a small [crossterm](https://crates.io/crates/crossterm) UI; the
@@ -105,7 +106,7 @@ berth (client)  ──unix socket──  berth --daemon
 - No scrollback browsing yet: the daemon keeps 2000 lines, but the UI only
   shows/repaints the current screen.
 - One attached client per session.
-- Sessions die with the daemon; `berth stop` kills them all.
+- Sessions die with the daemon; `cygnus stop` kills them all.
 - Unix only.
 
 ## Layout

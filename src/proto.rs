@@ -82,9 +82,9 @@ pub fn read_frame(r: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
 
 pub fn socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("berth.sock");
+        return PathBuf::from(dir).join("cygnus.sock");
     }
-    PathBuf::from(format!("/tmp/berth-{}.sock", unsafe { libc::getuid() }))
+    PathBuf::from(format!("/tmp/cygnus-{}.sock", unsafe { libc::getuid() }))
 }
 
 pub fn now_secs() -> u64 {

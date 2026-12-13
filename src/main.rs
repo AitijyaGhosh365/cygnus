@@ -16,10 +16,10 @@ fn main() -> Result<()> {
         Some("stop") => client::stop_cli(),
         Some("-h") | Some("--help") => {
             println!(
-                "berth — a small terminal session dock\n\n\
-                 usage:\n  berth                 open the session list\n  berth ls              list sessions\n  \
-                 berth new [name]      create a session\n  berth attach <name>   attach directly\n  \
-                 berth kill <name>     kill a session\n\n\
+                "cygnus — a small terminal session dock\n\n\
+                 usage:\n  cygnus                 open the session list\n  cygnus ls              list sessions\n  \
+                 cygnus new [name]      create a session\n  cygnus attach <name>   attach directly\n  \
+                 cygnus kill <name>     kill a session\n\n\
                  in a session: Ctrl-] detaches"
             );
             Ok(())
