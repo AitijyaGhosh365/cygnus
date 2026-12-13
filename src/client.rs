@@ -3,7 +3,10 @@ use crate::term::Scanner;
 use anyhow::{bail, Context, Result};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
+    },
     execute, queue,
     style::{
         Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -1025,6 +1028,61 @@ impl Tui {
         self.selected = n.saturating_sub(1).min(len.saturating_sub(1));
     }
 
+    fn list_scroll(&self, body: usize) -> (usize, usize) {
+        let count = self.flat().len();
+        let scrolling = count > body;
+        let cap = body.saturating_sub(if scrolling { 2 } else { 0 }).max(1);
+        let half = cap / 2;
+        let start = if count <= cap {
+            0
+        } else if self.selected <= half {
+            0
+        } else if self.selected + (cap - half) >= count {
+            count - cap
+        } else {
+            self.selected - half
+        };
+        let start = start.min(count.saturating_sub(cap));
+        let end = (start + cap).min(count);
+        (start, end)
+    }
+
+    fn list_index_at(&self, row: u16, rows: u16) -> Option<usize> {
+        let count = self.flat().len();
+        if count == 0 {
+            return None;
+        }
+        let body = (rows as usize).saturating_sub(2);
+        let (start, end) = self.list_scroll(body);
+        let data_top = 1 + usize::from(start > 0);
+        let r = row as usize;
+        if r < data_top {
+            return None;
+        }
+        let idx = start + (r - data_top);
+        if idx < end {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn handle_mouse(&mut self, ev: MouseEvent, cols: u16, rows: u16) {
+        let (list_w, _) = pane_layout((cols as usize).max(24), true);
+        let over_list = (ev.column as usize) < list_w;
+        match ev.kind {
+            MouseEventKind::ScrollUp if over_list => self.step(-1),
+            MouseEventKind::ScrollDown if over_list => self.step(1),
+            MouseEventKind::Down(MouseButton::Left) if over_list => {
+                if let Some(idx) = self.list_index_at(ev.row, rows) {
+                    self.selected = idx;
+                    self.focus = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn save(&self) {
         let Some(path) = ui_path() else {
             return;
@@ -1381,21 +1439,7 @@ impl Tui {
             return Ok(());
         }
         let body = (h as usize).saturating_sub(1);
-        // The selection is now a single-row pill, so no extra rows are needed.
-        let scrolling = count > body;
-        let cap = body.saturating_sub(if scrolling { 2 } else { 0 }).max(1);
-        let half = cap / 2;
-        let start = if count <= cap {
-            0
-        } else if self.selected <= half {
-            0
-        } else if self.selected + (cap - half) >= count {
-            count - cap
-        } else {
-            self.selected - half
-        };
-        let start = start.min(count.saturating_sub(cap));
-        let end = (start + cap).min(count);
+        let (start, end) = self.list_scroll(body);
         let above = start;
         let below = count - end;
         let index_w = count.to_string().len();
@@ -1840,7 +1884,7 @@ pub fn run_tui() -> Result<()> {
     ensure_daemon()?;
     terminal::enable_raw_mode()?;
     let mut out = std::io::BufWriter::new(std::io::stdout());
-    execute!(out, EnterAlternateScreen, Hide)?;
+    execute!(out, EnterAlternateScreen, Hide, EnableMouseCapture)?;
     let result = (|| -> Result<()> {
         let mut tui = Tui::new()?;
         let mut stdin = std::io::stdin();
@@ -1921,10 +1965,14 @@ pub fn run_tui() -> Result<()> {
                 }
             } else {
                 if event::poll(Duration::from_millis(20))? {
-                    if let Event::Key(key) = event::read()? {
-                        if let Flow::Quit = tui.handle(key)? {
-                            return Ok(());
+                    match event::read()? {
+                        Event::Key(key) => {
+                            if let Flow::Quit = tui.handle(key)? {
+                                return Ok(());
+                            }
                         }
+                        Event::Mouse(ev) => tui.handle_mouse(ev, cols, rows),
+                        _ => {}
                     }
                 }
                 if last_refresh.elapsed() >= Duration::from_secs(1) {
@@ -1937,7 +1985,7 @@ pub fn run_tui() -> Result<()> {
             std::thread::sleep(Duration::from_millis(15));
         }
     })();
-    let _ = execute!(out, Show, LeaveAlternateScreen);
+    let _ = execute!(out, DisableMouseCapture, Show, LeaveAlternateScreen);
     terminal::disable_raw_mode()?;
     result
 }
