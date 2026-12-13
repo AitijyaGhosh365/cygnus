@@ -1559,7 +1559,8 @@ impl Tui {
             if (row as usize) >= y as usize + h as usize {
                 break;
             }
-            row += self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
+            self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
+            row += 1;
         }
         if below > 0 && (row as usize) < y as usize + h as usize {
             queue!(
@@ -1582,24 +1583,18 @@ impl Tui {
         index_w: usize,
         idx: usize,
         entry: &FlatEntry,
-    ) -> Result<u16> {
+    ) -> Result<()> {
         let active = idx == self.selected;
-        let cy = if active { y + 1 } else { y };
         if active {
             queue!(
                 out,
                 MoveTo(x, y),
-                SetForegroundColor(ACCENT),
                 SetBackgroundColor(SEL_BG),
-                Print("╭"),
-                Print("─".repeat(cw.saturating_sub(2))),
-                Print("╮"),
-                MoveTo(x, cy),
                 Print(" ".repeat(cw)),
-                MoveTo(x, cy)
+                MoveTo(x, y)
             )?;
         } else {
-            queue!(out, MoveTo(x, cy))?;
+            queue!(out, MoveTo(x, y))?;
         }
         let cursor = if active {
             if self.move_mode {
@@ -1625,11 +1620,11 @@ impl Tui {
                     tree::at(&self.items, &entry.path).and_then(tree::group)
                 else {
                     queue!(out, ResetColor)?;
-                    return Ok(if active { 3 } else { 1 });
+                    return Ok(());
                 };
                 queue!(
                     out,
-                    MoveTo(glyph_x, cy),
+                    MoveTo(glyph_x, y),
                     SetForegroundColor(MUTED),
                     Print(if collapsed { "▸ " } else { "▾ " })
                 )?;
@@ -1646,12 +1641,12 @@ impl Tui {
                 };
                 queue!(
                     out,
-                    MoveTo(name_x, cy),
+                    MoveTo(name_x, y),
                     SetForegroundColor(ACCENT),
                     SetAttribute(Attribute::Bold),
                     Print(clip(&label, name_w)),
                     SetAttribute(Attribute::Reset),
-                    MoveTo(x + (cw.saturating_sub(count_w)) as u16, cy),
+                    MoveTo(x + (cw.saturating_sub(count_w)) as u16, y),
                     SetForegroundColor(MUTED),
                     Print(&count_text)
                 )?;
@@ -1663,7 +1658,7 @@ impl Tui {
                 if entry.indent > 0 {
                     queue!(
                         out,
-                        MoveTo(name_x, cy),
+                        MoveTo(name_x, y),
                         SetForegroundColor(MUTED),
                         Print("└ ")
                     )?;
@@ -1687,7 +1682,7 @@ impl Tui {
                 };
                 queue!(
                     out,
-                    MoveTo(name_x, cy),
+                    MoveTo(name_x, y),
                     SetForegroundColor(color),
                     SetAttribute(if active {
                         Attribute::Bold
@@ -1700,26 +1695,15 @@ impl Tui {
                 if !age_text.is_empty() {
                     queue!(
                         out,
-                        MoveTo(x + (cw.saturating_sub(age_w)) as u16, cy),
+                        MoveTo(x + (cw.saturating_sub(age_w)) as u16, y),
                         SetForegroundColor(MUTED),
                         Print(&age_text)
                     )?;
                 }
             }
         }
-        if active {
-            queue!(
-                out,
-                MoveTo(x, y + 2),
-                SetForegroundColor(ACCENT),
-                SetBackgroundColor(SEL_BG),
-                Print("╰"),
-                Print("─".repeat(cw.saturating_sub(2))),
-                Print("╯")
-            )?;
-        }
         queue!(out, ResetColor)?;
-        Ok(if active { 3 } else { 1 })
+        Ok(())
     }
 
     fn draw_preview(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
