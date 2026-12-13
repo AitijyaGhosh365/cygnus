@@ -1797,15 +1797,29 @@ impl Tui {
                     name.to_string()
                 };
                 let sel = renaming && self.rename_fresh;
+                if sel {
+                    queue!(
+                        out,
+                        MoveTo(name_x, y),
+                        SetBackgroundColor(ACCENT),
+                        SetForegroundColor(Color::White),
+                        SetAttribute(Attribute::Bold),
+                        Print(clip(&label, name_w)),
+                        SetAttribute(Attribute::NormalIntensity),
+                        SetBackgroundColor(SEL_BG)
+                    )?;
+                } else {
+                    queue!(
+                        out,
+                        MoveTo(name_x, y),
+                        SetForegroundColor(GROUP),
+                        SetAttribute(Attribute::Bold),
+                        Print(clip(&label, name_w)),
+                        SetAttribute(Attribute::NormalIntensity)
+                    )?;
+                }
                 queue!(
                     out,
-                    MoveTo(name_x, y),
-                    SetBackgroundColor(if sel { ACCENT } else { Color::Reset }),
-                    SetForegroundColor(if sel { Color::White } else { GROUP }),
-                    SetAttribute(Attribute::Bold),
-                    Print(clip(&label, name_w)),
-                    SetAttribute(Attribute::NormalIntensity),
-                    SetBackgroundColor(Color::Reset),
                     MoveTo(x + (cw.saturating_sub(count_w)) as u16, y),
                     SetForegroundColor(MUTED),
                     Print(&count_text)
@@ -1835,20 +1849,31 @@ impl Tui {
                     name.to_string()
                 };
                 let sel = renaming && self.rename_fresh;
-                queue!(
-                    out,
-                    MoveTo(name_x, y),
-                    SetBackgroundColor(if sel { ACCENT } else { Color::Reset }),
-                    SetForegroundColor(if sel { Color::White } else { Color::Reset }),
-                    SetAttribute(if active {
-                        Attribute::Bold
-                    } else {
-                        Attribute::NormalIntensity
-                    }),
-                    Print(clip(&label, name_w)),
-                    SetAttribute(Attribute::NormalIntensity),
-                    SetBackgroundColor(Color::Reset)
-                )?;
+                if sel {
+                    queue!(
+                        out,
+                        MoveTo(name_x, y),
+                        SetBackgroundColor(ACCENT),
+                        SetForegroundColor(Color::White),
+                        SetAttribute(Attribute::Bold),
+                        Print(clip(&label, name_w)),
+                        SetAttribute(Attribute::NormalIntensity),
+                        SetBackgroundColor(SEL_BG)
+                    )?;
+                } else {
+                    queue!(
+                        out,
+                        MoveTo(name_x, y),
+                        SetForegroundColor(Color::Reset),
+                        SetAttribute(if active {
+                            Attribute::Bold
+                        } else {
+                            Attribute::NormalIntensity
+                        }),
+                        Print(clip(&label, name_w)),
+                        SetAttribute(Attribute::NormalIntensity)
+                    )?;
+                }
                 if !age_text.is_empty() {
                     queue!(
                         out,
