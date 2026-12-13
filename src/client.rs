@@ -374,15 +374,6 @@ fn term_color(color: vt100::Color) -> Color {
     }
 }
 
-const LIVE_BG: Color = Color::Rgb { r: 0, g: 0, b: 0 };
-
-fn screen_bg(color: vt100::Color) -> Color {
-    match color {
-        vt100::Color::Default => LIVE_BG,
-        _ => term_color(color),
-    }
-}
-
 const SHADOW: Color = Color::Rgb {
     r: 24,
     g: 24,
@@ -961,15 +952,12 @@ fn draw_live_cells(
                 r >= sr && r <= er && !(r == sr && c < sc) && !(r == er && c > ec)
             });
             let mut fg = term_color(cell.fgcolor());
-            let mut bg = screen_bg(cell.bgcolor());
+            let mut bg = term_color(cell.bgcolor());
             if cell.inverse() {
                 std::mem::swap(&mut fg, &mut bg);
-                if let Color::Reset = bg {
-                    bg = LIVE_BG;
-                }
             }
             if selected {
-                fg = ON_ACCENT;
+                fg = Color::White;
                 bg = ACCENT;
             }
             queue!(
@@ -999,7 +987,7 @@ fn draw_live_cells(
         let (cr, cc) = screen.cursor_position();
         if (cr as usize) < h && (cc as usize) < w {
             if let Some(cell) = screen.cell(cr, cc) {
-                let fg = screen_bg(cell.bgcolor());
+                let fg = term_color(cell.bgcolor());
                 let bg = match cell.fgcolor() {
                     vt100::Color::Default => Color::White,
                     _ => term_color(cell.fgcolor()),
