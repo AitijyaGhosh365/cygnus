@@ -814,8 +814,8 @@ const SESSION_RGB: [(u8, u8, u8); 8] = [
 ];
 
 const HELP_FULL: &str =
-    "↑↓ nav  1–9 jump  G goto  ↵ open  a add  g group  r rename  m move  x del  ⌃q quit";
-const HELP_SHORT: &str = "↑↓  1–9  G  ↵  a  g  r  m  x  ⌃q";
+    "↑↓ nav  1–9 jump  g goto  ↵ open  a add  c group  r rename  m move  x del  ⌃q quit";
+const HELP_SHORT: &str = "↑↓  1–9  g  ↵  a  c  r  m  x  ⌃q";
 
 #[derive(Default, Serialize, Deserialize)]
 struct UiState {
@@ -1154,23 +1154,26 @@ impl Tui {
 
         if self.goto.is_some() {
             match key.code {
-                KeyCode::Esc => self.goto = None,
-                KeyCode::Enter => {
-                    if let Some(digits) = self.goto.take() {
-                        if let Ok(n) = digits.parse::<usize>() {
-                            self.jump_to(n);
-                        }
-                    }
-                }
+                KeyCode::Esc | KeyCode::Enter => self.goto = None,
                 KeyCode::Backspace => {
                     if let Some(buffer) = self.goto.as_mut() {
                         buffer.pop();
+                    }
+                    if let Some(digits) = self.goto.as_deref() {
+                        if let Ok(n) = digits.parse::<usize>() {
+                            self.jump_to(n);
+                        }
                     }
                 }
                 KeyCode::Char(ch @ '0'..='9') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     if let Some(buffer) = self.goto.as_mut() {
                         if buffer.len() < 4 {
                             buffer.push(ch);
+                        }
+                    }
+                    if let Some(digits) = self.goto.as_deref() {
+                        if let Ok(n) = digits.parse::<usize>() {
+                            self.jump_to(n);
                         }
                     }
                 }
@@ -1193,7 +1196,7 @@ impl Tui {
                 let len = self.flat().len();
                 self.selected = index.min(len.saturating_sub(1));
             }
-            KeyCode::Char('G') => self.goto = Some(String::new()),
+            KeyCode::Char('g') => self.goto = Some(String::new()),
             KeyCode::Enter => {
                 let Some(entry) = self.focused() else {
                     return Ok(Flow::Continue);
@@ -1243,7 +1246,7 @@ impl Tui {
                     _ => {}
                 }
             }
-            KeyCode::Char('g') => {
+            KeyCode::Char('c') => {
                 let name = unique_group_name(&self.items);
                 let path = tree::add_group(&mut self.items, name.clone());
                 self.save();
@@ -1794,7 +1797,7 @@ impl Tui {
         let goto_text = self
             .goto
             .as_deref()
-            .map(|digits| format!("goto {digits} ↵  esc cancel"));
+            .map(|digits| format!("goto {digits}  esc exit"));
         let hint: &str = goto_text.as_deref().unwrap_or_else(|| {
             if self.focus {
                 "esc / ctrl-] back to list"

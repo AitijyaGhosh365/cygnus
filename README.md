@@ -22,7 +22,7 @@ gives the same session as a full-screen terminal.
  since 12m ago
  id    1
 ──────────────────────────────────────────────────────────────────────────
- ↑↓ nav · 1–9 jump · ↵ open · a add · g group · r rename · m move · x delete · Ctrl+Q quit
+ ↑↓ nav · 1–9 jump · g goto · ↵ open · a add · c group · r rename · m move · x delete · Ctrl+Q quit
 ```
 
 ## Build
