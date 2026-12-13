@@ -767,7 +767,7 @@ fn draw_pane_title(
 fn draw_bar_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str) -> Result<()> {
     let mut used = 0usize;
     let mut first = true;
-    queue!(out, MoveTo(x, y))?;
+    queue!(out, MoveTo(x, y), SetBackgroundColor(BAR_BG))?;
     for part in text.split("  ") {
         if used >= width {
             break;
@@ -791,7 +791,7 @@ fn draw_bar_hints(out: &mut impl Write, x: u16, y: u16, width: usize, text: &str
             SetForegroundColor(ACCENT),
             SetAttribute(Attribute::Bold),
             Print(key),
-            SetAttribute(Attribute::Reset)
+            SetAttribute(Attribute::NormalIntensity)
         )?;
         if used < width && !rest.is_empty() {
             let rest = clip(rest, width - used);
@@ -813,8 +813,9 @@ const SESSION_RGB: [(u8, u8, u8); 8] = [
     (244, 114, 182),
 ];
 
-const HELP_FULL: &str = "↑↓ nav  1–9 jump  ↵ open  a add  g group  r rename  m move  x del  q quit";
-const HELP_SHORT: &str = "↑↓  1–9  ↵  a  g  r  m  x  q";
+const HELP_FULL: &str =
+    "↑↓ nav  1–9 jump  ↵ open  a add  g group  r rename  m move  x del  ⌃q quit";
+const HELP_SHORT: &str = "↑↓  1–9  ↵  a  g  r  m  x  ⌃q";
 
 #[derive(Default, Serialize, Deserialize)]
 struct UiState {
@@ -1155,7 +1156,9 @@ impl Tui {
         }
 
         match key.code {
-            KeyCode::Char('q') => return Ok(Flow::Quit),
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Ok(Flow::Quit)
+            }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok(Flow::Quit)
             }
@@ -1481,7 +1484,7 @@ impl Tui {
                     SetForegroundColor(if active { ON_ACCENT } else { ACCENT }),
                     SetAttribute(Attribute::Bold),
                     Print(clip(&label, name_w)),
-                    SetAttribute(Attribute::Reset),
+                    SetAttribute(Attribute::NormalIntensity),
                     MoveTo(base_x + (base_w.saturating_sub(count_w)) as u16, base_y),
                     SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
                     Print(&count_text)
@@ -1527,10 +1530,10 @@ impl Tui {
                     SetAttribute(if active {
                         Attribute::Bold
                     } else {
-                        Attribute::Reset
+                        Attribute::NormalIntensity
                     }),
                     Print(clip(&label, name_w)),
-                    SetAttribute(Attribute::Reset)
+                    SetAttribute(Attribute::NormalIntensity)
                 )?;
                 if !age_text.is_empty() {
                     queue!(
