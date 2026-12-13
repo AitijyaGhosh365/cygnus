@@ -1894,26 +1894,13 @@ pub fn run_tui() -> Result<()> {
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         let mut last_refresh = Instant::now() - Duration::from_secs(10);
-        let mut mouse_on = true;
         loop {
             let (cols, rows) = terminal::size()?;
-            let (_, live_w) = pane_layout((cols as usize).max(24), true);
+            let (list_w, live_w) = pane_layout((cols as usize).max(24), true);
             tui.ensure_live(
                 live_w.saturating_sub(2) as u16,
                 rows.saturating_sub(2) as u16,
             )?;
-
-            // Keep mouse tracking off while typing into the terminal so the
-            // shell doesn't receive raw mouse sequences as keystrokes.
-            let want_mouse = !tui.focus;
-            if want_mouse != mouse_on {
-                if want_mouse {
-                    execute!(out, EnableMouseCapture)?;
-                } else {
-                    execute!(out, DisableMouseCapture)?;
-                }
-                mouse_on = want_mouse;
-            }
 
             // stream the session's screen into the right pane
             if let Some(live) = tui.live.as_mut() {
@@ -1961,18 +1948,71 @@ pub fn run_tui() -> Result<()> {
                     if n == 0 {
                         tui.focus = false;
                     } else {
-                        let mut data = Vec::with_capacity(n);
+                        let mut fwd = Vec::with_capacity(n);
                         let mut leave = n == 1 && buf[0] == 0x1b;
-                        for &byte in &buf[..n] {
+                        let mut i = 0;
+                        while i < n {
+                            let byte = buf[i];
                             if byte == DETACH {
                                 leave = true;
-                            } else {
-                                data.push(byte);
+                                i += 1;
+                                continue;
                             }
+                            // SGR mouse: ESC [ < b ; x ; y M (press) / m (release)
+                            if byte == 0x1b && i + 2 < n && buf[i + 1] == b'[' && buf[i + 2] == b'<'
+                            {
+                                let mut j = i + 3;
+                                while j < n && buf[j] != b'M' && buf[j] != b'm' && j < i + 48 {
+                                    j += 1;
+                                }
+                                if j < n && (buf[j] == b'M' || buf[j] == b'm') {
+                                    let down = buf[j] == b'M';
+                                    let mut nums = [0i64; 3];
+                                    let mut part = 0usize;
+                                    for &c in &buf[i + 3..j] {
+                                        if c == b';' {
+                                            part += 1;
+                                        } else if part < 3 && c.is_ascii_digit() {
+                                            nums[part] = nums[part] * 10 + (c - b'0') as i64;
+                                        }
+                                    }
+                                    let (button, col, row) = (
+                                        nums[0],
+                                        (nums[1] - 1).max(0) as u16,
+                                        (nums[2] - 1).max(0) as u16,
+                                    );
+                                    if (col as usize) < list_w {
+                                        if down {
+                                            match button {
+                                                0 => {
+                                                    if let Some(idx) = tui.list_index_at(row, rows)
+                                                    {
+                                                        tui.selected = idx;
+                                                        tui.focus = false;
+                                                    }
+                                                }
+                                                64 => tui.step(-1),
+                                                65 => tui.step(1),
+                                                _ => {}
+                                            }
+                                        }
+                                    } else if down {
+                                        match button {
+                                            64 => fwd.extend_from_slice(b"\x1b[A"),
+                                            65 => fwd.extend_from_slice(b"\x1b[B"),
+                                            _ => fwd.extend_from_slice(&buf[i..=j]),
+                                        }
+                                    }
+                                    i = j + 1;
+                                    continue;
+                                }
+                            }
+                            fwd.push(byte);
+                            i += 1;
                         }
-                        if !data.is_empty() {
+                        if !fwd.is_empty() {
                             if let Some(live) = tui.live.as_mut() {
-                                write_frame(&mut live.client.stream, TAG_DATA, &data)?;
+                                write_frame(&mut live.client.stream, TAG_DATA, &fwd)?;
                             }
                         }
                         if leave {
