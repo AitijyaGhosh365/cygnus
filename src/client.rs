@@ -144,11 +144,99 @@ fn age(created: u64) -> String {
     }
 }
 
+const STAR_NAMES: &[&str] = &[
+    "Sirius",
+    "Vega",
+    "Rigel",
+    "Canopus",
+    "Arcturus",
+    "Betelgeuse",
+    "Capella",
+    "Procyon",
+    "Altair",
+    "Antares",
+    "Deneb",
+    "Polaris",
+    "Aldebaran",
+    "Pollux",
+    "Regulus",
+    "Spica",
+    "Fomalhaut",
+    "Achernar",
+    "Castor",
+    "Bellatrix",
+    "Alnilam",
+    "Alnitak",
+    "Mintaka",
+    "Mimosa",
+    "Alphard",
+    "Alioth",
+    "Dubhe",
+    "Mizar",
+    "Alcor",
+    "Suhail",
+    "Naos",
+    "Shaula",
+];
+
+const CONSTELLATIONS: &[&str] = &[
+    "Orion",
+    "Lyra",
+    "Cygnus",
+    "Aquila",
+    "Cassiopeia",
+    "Ursa Major",
+    "Ursa Minor",
+    "Draco",
+    "Andromeda",
+    "Pegasus",
+    "Perseus",
+    "Scorpius",
+    "Sagittarius",
+    "Leo",
+    "Gemini",
+    "Taurus",
+    "Aries",
+    "Virgo",
+    "Libra",
+    "Apus",
+    "Carina",
+    "Vela",
+    "Puppis",
+    "Hydra",
+    "Cepheus",
+    "Crux",
+    "Centaurus",
+    "Phoenix",
+    "Pavo",
+    "Tucana",
+    "Vulpecula",
+    "Aquarius",
+];
+
+fn random_offset(len: usize) -> usize {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0)
+        % len
+}
+
 fn unique_name(sessions: &[SessionInfo]) -> String {
-    let mut n = sessions.len() + 1;
+    let used = |name: &str| sessions.iter().any(|s| s.name == name);
+    let len = STAR_NAMES.len();
+    let start = random_offset(len);
+    for i in 0..len {
+        let name = STAR_NAMES[(start + i) % len];
+        if !used(name) {
+            return name.to_string();
+        }
+    }
+    let base = STAR_NAMES[random_offset(len)];
+    let mut n = 2;
     loop {
-        let candidate = format!("session-{n}");
-        if !sessions.iter().any(|s| s.name == candidate) {
+        let candidate = format!("{base}-{n}");
+        if !used(&candidate) {
             return candidate;
         }
         n += 1;
@@ -628,10 +716,20 @@ fn collect_group_names(items: &[Item], names: &mut Vec<String>) {
 fn unique_group_name(items: &[Item]) -> String {
     let mut names = Vec::new();
     collect_group_names(items, &mut names);
-    let mut n = 1;
+    let used = |name: &str| names.iter().any(|n| n.as_str() == name);
+    let len = CONSTELLATIONS.len();
+    let start = random_offset(len);
+    for i in 0..len {
+        let name = CONSTELLATIONS[(start + i) % len];
+        if !used(name) {
+            return name.to_string();
+        }
+    }
+    let base = CONSTELLATIONS[random_offset(len)];
+    let mut n = 2;
     loop {
-        let candidate = format!("Group {n}");
-        if !names.iter().any(|name| *name == candidate) {
+        let candidate = format!("{base}-{n}");
+        if !used(&candidate) {
             return candidate;
         }
         n += 1;
@@ -1250,7 +1348,7 @@ impl Tui {
                 queue!(
                     out,
                     MoveTo(boundary, row as u16),
-                    SetForegroundColor(MUTED),
+                    SetForegroundColor(ACCENT),
                     Print("\u{2502}")
                 )?;
             }
@@ -1261,7 +1359,7 @@ impl Tui {
                 queue!(
                     out,
                     MoveTo(boundary, row as u16),
-                    SetForegroundColor(MUTED),
+                    SetForegroundColor(ACCENT),
                     Print("\u{2502}")
                 )?;
             }
@@ -1411,8 +1509,11 @@ impl Tui {
             return Ok(());
         }
         let body = (h as usize).saturating_sub(1);
-        let scrolling = count > body;
-        let cap = body.saturating_sub(if scrolling { 2 } else { 0 }).max(1);
+        let extra = 2usize; // the rounded selection box turns one row into three
+        let scrolling = count + extra > body;
+        let cap = body
+            .saturating_sub(extra + if scrolling { 2 } else { 0 })
+            .max(1);
         let half = cap / 2;
         let start = if count <= cap {
             0
@@ -1443,8 +1544,7 @@ impl Tui {
             if (row as usize) >= y as usize + h as usize {
                 break;
             }
-            self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
-            row += 1;
+            row += self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
         }
         if below > 0 && (row as usize) < y as usize + h as usize {
             queue!(
@@ -1467,18 +1567,24 @@ impl Tui {
         index_w: usize,
         idx: usize,
         entry: &FlatEntry,
-    ) -> Result<()> {
+    ) -> Result<u16> {
         let active = idx == self.selected;
+        let cy = if active { y + 1 } else { y };
         if active {
             queue!(
                 out,
                 MoveTo(x, y),
+                SetForegroundColor(ACCENT),
                 SetBackgroundColor(SEL_BG),
+                Print("╭"),
+                Print("─".repeat(cw.saturating_sub(2))),
+                Print("╮"),
+                MoveTo(x, cy),
                 Print(" ".repeat(cw)),
-                MoveTo(x, y)
+                MoveTo(x, cy)
             )?;
         } else {
-            queue!(out, MoveTo(x, y))?;
+            queue!(out, MoveTo(x, cy))?;
         }
         let cursor = if active {
             if self.move_mode {
@@ -1504,11 +1610,11 @@ impl Tui {
                     tree::at(&self.items, &entry.path).and_then(tree::group)
                 else {
                     queue!(out, ResetColor)?;
-                    return Ok(());
+                    return Ok(if active { 3 } else { 1 });
                 };
                 queue!(
                     out,
-                    MoveTo(glyph_x, y),
+                    MoveTo(glyph_x, cy),
                     SetForegroundColor(MUTED),
                     Print(if collapsed { "▸ " } else { "▾ " })
                 )?;
@@ -1525,12 +1631,12 @@ impl Tui {
                 };
                 queue!(
                     out,
-                    MoveTo(name_x, y),
+                    MoveTo(name_x, cy),
                     SetForegroundColor(ACCENT),
                     SetAttribute(Attribute::Bold),
                     Print(clip(&label, name_w)),
                     SetAttribute(Attribute::Reset),
-                    MoveTo(x + (cw.saturating_sub(count_w)) as u16, y),
+                    MoveTo(x + (cw.saturating_sub(count_w)) as u16, cy),
                     SetForegroundColor(MUTED),
                     Print(&count_text)
                 )?;
@@ -1542,7 +1648,7 @@ impl Tui {
                 if entry.indent > 0 {
                     queue!(
                         out,
-                        MoveTo(name_x, y),
+                        MoveTo(name_x, cy),
                         SetForegroundColor(MUTED),
                         Print("└ ")
                     )?;
@@ -1566,7 +1672,7 @@ impl Tui {
                 };
                 queue!(
                     out,
-                    MoveTo(name_x, y),
+                    MoveTo(name_x, cy),
                     SetForegroundColor(color),
                     SetAttribute(if active {
                         Attribute::Bold
@@ -1579,15 +1685,26 @@ impl Tui {
                 if !age_text.is_empty() {
                     queue!(
                         out,
-                        MoveTo(x + (cw.saturating_sub(age_w)) as u16, y),
+                        MoveTo(x + (cw.saturating_sub(age_w)) as u16, cy),
                         SetForegroundColor(MUTED),
                         Print(&age_text)
                     )?;
                 }
             }
         }
+        if active {
+            queue!(
+                out,
+                MoveTo(x, y + 2),
+                SetForegroundColor(ACCENT),
+                SetBackgroundColor(SEL_BG),
+                Print("╰"),
+                Print("─".repeat(cw.saturating_sub(2))),
+                Print("╯")
+            )?;
+        }
         queue!(out, ResetColor)?;
-        Ok(())
+        Ok(if active { 3 } else { 1 })
     }
 
     fn draw_preview(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
