@@ -1131,29 +1131,11 @@ impl Tui {
         let gap = 2usize;
         let show_details = preview && width >= 74;
         let show_preview = preview && width >= 52;
-        let mut details_w = if show_details {
-            (width * 27 / 100).clamp(22, 32)
-        } else {
-            0
-        };
-        let mut preview_w = if show_preview {
-            (width * 30 / 100).clamp(20, 36)
-        } else {
-            0
-        };
-        let mut gaps =
-            (if details_w > 0 { 1 } else { 0 } + if preview_w > 0 { 1 } else { 0 }) * gap;
-        let mut list_w = width.saturating_sub(details_w + preview_w + gaps);
-        if list_w < 28 && preview_w > 0 {
-            preview_w = 0;
-            gaps = gaps.saturating_sub(gap);
-            list_w = width.saturating_sub(details_w + gaps);
-        }
-        if list_w < 28 && details_w > 0 {
-            details_w = 0;
-            gaps = gaps.saturating_sub(gap);
-            list_w = width.saturating_sub(preview_w + gaps);
-        }
+        let gaps = (if show_details { 1 } else { 0 } + if show_preview { 1 } else { 0 }) * gap;
+        let content = width.saturating_sub(gaps);
+        let details_w = if show_details { content * 25 / 100 } else { 0 };
+        let preview_w = if show_preview { content * 50 / 100 } else { 0 };
+        let list_w = content.saturating_sub(details_w + preview_w);
 
         let mut x = 0usize;
         if details_w > 0 {
@@ -1378,6 +1360,8 @@ impl Tui {
                 Print(" ".repeat(cw)),
                 MoveTo(x, y)
             )?;
+        } else {
+            queue!(out, MoveTo(x, y))?;
         }
         let cursor = if active {
             if self.move_mode {
