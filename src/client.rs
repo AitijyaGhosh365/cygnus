@@ -1000,10 +1000,6 @@ impl Tui {
         self.sessions.iter().find(|session| session.id == id)
     }
 
-    fn session_index(&self, id: u64) -> Option<usize> {
-        self.sessions.iter().position(|session| session.id == id)
-    }
-
     fn select_path(&mut self, path: &[usize]) {
         let flat = self.flat();
         self.selected = match tree::find_flat(&flat, path) {
@@ -1388,7 +1384,8 @@ impl Tui {
             if (row as usize) >= y as usize + h as usize {
                 break;
             }
-            row += self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
+            self.draw_row(out, x, row, cw, index_w, idx, &flat[idx])?;
+            row += 1;
         }
         if below > 0 && (row as usize) < y as usize + h as usize {
             queue!(
@@ -1411,29 +1408,18 @@ impl Tui {
         index_w: usize,
         idx: usize,
         entry: &FlatEntry,
-    ) -> Result<u16> {
+    ) -> Result<()> {
         let active = idx == self.selected;
-        let inset = usize::from(active && cw >= 3);
-        let base_x = x + inset as u16;
-        let base_y = if active { y + 1 } else { y };
-        let base_w = cw.saturating_sub(2 * inset);
-
         if active {
-            let inner = base_w.saturating_sub(2);
             queue!(
                 out,
-                MoveTo(base_x, y),
-                SetForegroundColor(ON_ACCENT),
-                SetBackgroundColor(ACCENT),
-                Print("╭"),
-                Print(" ".repeat(inner)),
-                Print("╮"),
-                MoveTo(base_x, base_y),
-                Print(" ".repeat(base_w)),
-                MoveTo(base_x, base_y)
+                MoveTo(x, y),
+                SetBackgroundColor(SEL_BG),
+                Print(" ".repeat(cw)),
+                MoveTo(x, y)
             )?;
         } else {
-            queue!(out, MoveTo(base_x, base_y))?;
+            queue!(out, MoveTo(x, y))?;
         }
         let cursor = if active {
             if self.move_mode {
@@ -1446,12 +1432,12 @@ impl Tui {
         };
         queue!(
             out,
-            SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
+            SetForegroundColor(if active { ACCENT } else { MUTED }),
             Print(cursor),
-            SetForegroundColor(if active { ON_ACCENT } else { DIM }),
+            SetForegroundColor(DIM),
             Print(format!("{:>width$} ", idx + 1, width = index_w))
         )?;
-        let glyph_x = base_x + (2 + index_w + 1) as u16;
+        let glyph_x = x + (2 + index_w + 1) as u16;
         let renaming = active && self.rename_path.as_deref() == Some(entry.path.as_slice());
         match entry.kind {
             FlatKind::Group => {
@@ -1459,19 +1445,19 @@ impl Tui {
                     tree::at(&self.items, &entry.path).and_then(tree::group)
                 else {
                     queue!(out, ResetColor)?;
-                    return Ok(if active { 3 } else { 1 });
+                    return Ok(());
                 };
                 queue!(
                     out,
-                    MoveTo(glyph_x, base_y),
-                    SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
+                    MoveTo(glyph_x, y),
+                    SetForegroundColor(MUTED),
                     Print(if collapsed { "▸ " } else { "▾ " })
                 )?;
                 let name_x = glyph_x + 2;
                 let count_text = children.len().to_string();
                 let count_w = count_text.chars().count();
-                let name_w = base_w
-                    .saturating_sub((name_x - base_x) as usize + count_w + 1)
+                let name_w = cw
+                    .saturating_sub((name_x - x) as usize + count_w + 1)
                     .max(4);
                 let label = if renaming {
                     format!("{}▌", self.rename.as_deref().unwrap_or(""))
@@ -1480,25 +1466,24 @@ impl Tui {
                 };
                 queue!(
                     out,
-                    MoveTo(name_x, base_y),
-                    SetForegroundColor(if active { ON_ACCENT } else { ACCENT }),
+                    MoveTo(name_x, y),
+                    SetForegroundColor(Color::Reset),
                     SetAttribute(Attribute::Bold),
                     Print(clip(&label, name_w)),
                     SetAttribute(Attribute::NormalIntensity),
-                    MoveTo(base_x + (base_w.saturating_sub(count_w)) as u16, base_y),
-                    SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
+                    MoveTo(x + (cw.saturating_sub(count_w)) as u16, y),
+                    SetForegroundColor(MUTED),
                     Print(&count_text)
                 )?;
             }
             FlatKind::Slot(id) => {
                 let session = self.session_for(id);
-                let alive = session.map(|session| session.alive).unwrap_or(false);
                 let mut name_x = glyph_x;
                 if entry.indent > 0 {
                     queue!(
                         out,
-                        MoveTo(name_x, base_y),
-                        SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
+                        MoveTo(name_x, y),
+                        SetForegroundColor(MUTED),
                         Print("└ ")
                     )?;
                     name_x += 2;
@@ -1507,16 +1492,7 @@ impl Tui {
                     .map(|session| age(session.created))
                     .unwrap_or_default();
                 let age_w = age_text.chars().count();
-                let name_w = base_w
-                    .saturating_sub((name_x - base_x) as usize + age_w + 1)
-                    .max(4);
-                let color = if active {
-                    ON_ACCENT
-                } else if alive {
-                    session_color(self.session_index(id).unwrap_or(idx))
-                } else {
-                    MUTED
-                };
+                let name_w = cw.saturating_sub((name_x - x) as usize + age_w + 1).max(4);
                 let name = session.map(|session| session.name.as_str()).unwrap_or("?");
                 let label = if renaming {
                     format!("{}▌", self.rename.as_deref().unwrap_or(""))
@@ -1525,8 +1501,8 @@ impl Tui {
                 };
                 queue!(
                     out,
-                    MoveTo(name_x, base_y),
-                    SetForegroundColor(color),
+                    MoveTo(name_x, y),
+                    SetForegroundColor(Color::Reset),
                     SetAttribute(if active {
                         Attribute::Bold
                     } else {
@@ -1538,27 +1514,15 @@ impl Tui {
                 if !age_text.is_empty() {
                     queue!(
                         out,
-                        MoveTo(base_x + (base_w.saturating_sub(age_w)) as u16, base_y),
-                        SetForegroundColor(if active { ON_ACCENT } else { MUTED }),
+                        MoveTo(x + (cw.saturating_sub(age_w)) as u16, y),
+                        SetForegroundColor(MUTED),
                         Print(&age_text)
                     )?;
                 }
             }
         }
-        if active {
-            let inner = base_w.saturating_sub(2);
-            queue!(
-                out,
-                MoveTo(base_x, y + 2),
-                SetForegroundColor(ON_ACCENT),
-                SetBackgroundColor(ACCENT),
-                Print("╰"),
-                Print(" ".repeat(inner)),
-                Print("╯")
-            )?;
-        }
         queue!(out, ResetColor)?;
-        Ok(if active { 3 } else { 1 })
+        Ok(())
     }
 
     fn draw_preview(&self, out: &mut impl Write, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
@@ -1642,7 +1606,7 @@ impl Tui {
                         queue!(
                             out,
                             MoveTo(x, y + 1 + i as u16),
-                            SetForegroundColor(session_color(*id as usize)),
+                            SetForegroundColor(Color::Reset),
                             Print(clip(name, cw)),
                             ResetColor
                         )?;
