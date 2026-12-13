@@ -952,6 +952,7 @@ struct Live {
     scanner: Scanner,
     cols: u16,
     rows: u16,
+    scroll: usize,
 }
 
 enum Flow {
@@ -1071,8 +1072,20 @@ impl Tui {
         let (list_w, _) = pane_layout((cols as usize).max(24), true);
         let over_list = (ev.column as usize) < list_w;
         match ev.kind {
-            MouseEventKind::ScrollUp if over_list => self.step(-1),
-            MouseEventKind::ScrollDown if over_list => self.step(1),
+            MouseEventKind::ScrollUp => {
+                if over_list {
+                    self.step(-1);
+                } else {
+                    self.scroll_live(1);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if over_list {
+                    self.step(1);
+                } else {
+                    self.scroll_live(-1);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if over_list {
                     if let Some(idx) = self.list_index_at(ev.row, rows) {
@@ -1085,6 +1098,21 @@ impl Tui {
             }
             _ => {}
         }
+    }
+
+    fn scroll_live(&mut self, delta: isize) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let len = live.parser.screen().scrollback_len();
+        let cur = live.scroll;
+        let next = if delta > 0 {
+            (cur + delta as usize).min(len)
+        } else {
+            cur.saturating_sub(delta.unsigned_abs())
+        };
+        live.scroll = next;
+        live.parser.screen_mut().set_scrollback(next);
     }
 
     fn save(&self) {
@@ -1735,9 +1763,10 @@ impl Tui {
                     return Ok(());
                 }
                 write_json(&mut live.client.stream, &Req::Resize { cols, rows })?;
-                live.parser = vt100::Parser::new(nz(rows), nz(cols), 0);
+                live.parser.set_size(nz(rows), nz(cols));
                 live.cols = cols;
                 live.rows = rows;
+                live.parser.screen_mut().set_scrollback(live.scroll);
                 return Ok(());
             }
         }
@@ -1757,10 +1786,11 @@ impl Tui {
         self.live = Some(Live {
             id: target,
             client,
-            parser: vt100::Parser::new(nz(rows), nz(cols), 0),
+            parser: vt100::Parser::new(nz(rows), nz(cols), 2000),
             scanner: Scanner::new(),
             cols,
             rows,
+            scroll: 0,
         });
         Ok(())
     }
@@ -1779,6 +1809,11 @@ impl Tui {
                     return Ok(());
                 };
                 if let Some(live) = &self.live {
+                    let scroll_tag = if live.scroll > 0 {
+                        format!("↑{}", live.scroll)
+                    } else {
+                        String::new()
+                    };
                     if self.focus {
                         queue!(
                             out,
@@ -1789,13 +1824,31 @@ impl Tui {
                             SetForegroundColor(ON_ACCENT),
                             SetAttribute(Attribute::Bold),
                             Print(clip(&session.name, cw)),
-                            SetAttribute(Attribute::NormalIntensity),
-                            ResetColor
+                            SetAttribute(Attribute::NormalIntensity)
                         )?;
+                        if !scroll_tag.is_empty() {
+                            queue!(
+                                out,
+                                MoveTo(
+                                    x + (cw.saturating_sub(scroll_tag.chars().count())) as u16,
+                                    y
+                                ),
+                                Print(&scroll_tag)
+                            )?;
+                        }
+                        queue!(out, ResetColor)?;
                     } else {
-                        draw_pane_title(out, x, y, cw, &session.name, "")?;
+                        draw_pane_title(out, x, y, cw, &session.name, &scroll_tag)?;
                     }
-                    draw_live_cells(out, live.parser.screen(), x, y + 1, cw, body, self.focus)?;
+                    draw_live_cells(
+                        out,
+                        live.parser.screen(),
+                        x,
+                        y + 1,
+                        cw,
+                        body,
+                        self.focus && live.scroll == 0,
+                    )?;
                 } else {
                     self.draw_preview(out, outer_x, y, w, h)?;
                 }
@@ -1998,8 +2051,8 @@ pub fn run_tui() -> Result<()> {
                                         }
                                     } else if down {
                                         match button {
-                                            64 => fwd.extend_from_slice(b"\x1b[A"),
-                                            65 => fwd.extend_from_slice(b"\x1b[B"),
+                                            64 => tui.scroll_live(1),
+                                            65 => tui.scroll_live(-1),
                                             _ => fwd.extend_from_slice(&buf[i..=j]),
                                         }
                                     }
