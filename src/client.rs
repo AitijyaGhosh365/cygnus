@@ -56,6 +56,11 @@ const MUTED: Color = Color::Rgb {
     g: 85,
     b: 99,
 };
+const GROUP: Color = Color::Rgb {
+    r: 255,
+    g: 176,
+    b: 96,
+};
 const DETACH: u8 = 0x1d; // Ctrl-]
 
 struct Client {
@@ -1467,7 +1472,7 @@ impl Tui {
                 queue!(
                     out,
                     MoveTo(name_x, y),
-                    SetForegroundColor(Color::Reset),
+                    SetForegroundColor(GROUP),
                     SetAttribute(Attribute::Bold),
                     Print(clip(&label, name_w)),
                     SetAttribute(Attribute::NormalIntensity),
