@@ -1872,9 +1872,9 @@ impl Tui {
                         out,
                         MoveTo(name_x, y),
                         SetForegroundColor(MUTED),
-                        Print("└ ")
+                        Print("   └ ")
                     )?;
-                    name_x += 2;
+                    name_x += 5;
                 }
                 let age_text = session
                     .map(|session| age(session.created))
