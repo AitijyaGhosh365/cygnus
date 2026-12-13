@@ -895,6 +895,32 @@ fn write_osc52(out: &mut impl Write, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn copy_external(text: &str) {
+    let tools: [(&str, &[&str]); 3] = [
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (tool, args) in tools {
+        match Command::new(tool)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+                return;
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
 fn sel_bounds(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16) {
     if a <= b {
         (a.0, a.1, b.0, b.1)
@@ -1152,53 +1178,70 @@ impl Tui {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if over_list {
-                    if let Some(live) = self.live.as_mut() {
-                        live.sel_anchor = None;
-                    }
+                    self.sel_clear();
                     if let Some(idx) = self.list_index_at(ev.row, rows) {
                         self.selected = idx;
                         self.focus = false;
                     }
                 } else if let Some(cell) = cell_at(ev.column, ev.row) {
-                    if let Some(live) = self.live.as_mut() {
-                        live.sel_anchor = Some(cell);
-                        live.sel_end = cell;
-                    }
+                    self.sel_start(cell);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if !over_list {
                     if let Some(cell) = cell_at(ev.column, ev.row) {
-                        if let Some(live) = self.live.as_mut() {
-                            if live.sel_anchor.is_some() {
-                                live.sel_end = cell;
-                            }
-                        }
+                        self.sel_extend(cell);
                     }
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if over_list {
-                    return;
-                }
-                let Some(live) = self.live.as_mut() else {
-                    return;
-                };
-                let Some(anchor) = live.sel_anchor.take() else {
-                    return;
-                };
-                let end = live.sel_end;
-                let (sr, sc, er, ec) = sel_bounds(anchor, end);
-                if sr == er && sc == ec {
-                    self.focus = true;
-                } else {
-                    let text = live.parser.screen().contents_between(sr, sc, er, ec);
-                    if !text.is_empty() {
-                        self.clipboard = Some(text);
-                    }
+                if !over_list {
+                    self.sel_finish();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn sel_clear(&mut self) {
+        if let Some(live) = self.live.as_mut() {
+            live.sel_anchor = None;
+        }
+    }
+
+    fn sel_start(&mut self, cell: (u16, u16)) {
+        if let Some(live) = self.live.as_mut() {
+            live.sel_anchor = Some(cell);
+            live.sel_end = cell;
+        }
+    }
+
+    fn sel_extend(&mut self, cell: (u16, u16)) {
+        if let Some(live) = self.live.as_mut() {
+            if live.sel_anchor.is_some() {
+                live.sel_end = cell;
+            }
+        }
+    }
+
+    fn sel_finish(&mut self) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let Some(anchor) = live.sel_anchor.take() else {
+            return;
+        };
+        let end = live.sel_end;
+        let (sr, sc, er, ec) = sel_bounds(anchor, end);
+        if sr == er && sc == ec {
+            self.focus = true;
+        } else {
+            let text = live.parser.screen().contents_between(sr, sc, er, ec);
+            if !text.is_empty() {
+                let count = text.chars().count();
+                self.clipboard = Some(text);
+                self.status = format!("copied {count} chars");
+            }
         }
     }
 
@@ -2157,11 +2200,24 @@ pub fn run_tui() -> Result<()> {
                                                 _ => {}
                                             }
                                         }
-                                    } else if down {
-                                        match button {
-                                            64 => tui.scroll_live(4),
-                                            65 => tui.scroll_live(-4),
-                                            _ => fwd.extend_from_slice(&buf[i..=j]),
+                                    } else {
+                                        let live_x = (list_w + 2) as u16;
+                                        let cw = live_w.saturating_sub(2) as u16;
+                                        let body = rows.saturating_sub(2);
+                                        let tc = col.saturating_sub(live_x + 1);
+                                        let tr = row.saturating_sub(1);
+                                        if tc < cw && tr < body {
+                                            if down {
+                                                match button {
+                                                    64 => tui.scroll_live(4),
+                                                    65 => tui.scroll_live(-4),
+                                                    0 => tui.sel_start((tr, tc)),
+                                                    32 => tui.sel_extend((tr, tc)),
+                                                    _ => {}
+                                                }
+                                            } else if button == 0 {
+                                                tui.sel_finish();
+                                            }
                                         }
                                     }
                                     i = j + 1;
@@ -2202,6 +2258,7 @@ pub fn run_tui() -> Result<()> {
             tui.draw(&mut out, true)?;
             if let Some(text) = tui.clipboard.take() {
                 write_osc52(&mut out, &text)?;
+                copy_external(&text);
             }
             std::thread::sleep(Duration::from_millis(15));
         }
