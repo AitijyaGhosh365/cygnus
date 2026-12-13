@@ -1076,14 +1076,14 @@ impl Tui {
                 if over_list {
                     self.step(-1);
                 } else {
-                    self.scroll_live(1);
+                    self.scroll_live(4);
                 }
             }
             MouseEventKind::ScrollDown => {
                 if over_list {
                     self.step(1);
                 } else {
-                    self.scroll_live(-1);
+                    self.scroll_live(-4);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -2051,8 +2051,8 @@ pub fn run_tui() -> Result<()> {
                                         }
                                     } else if down {
                                         match button {
-                                            64 => tui.scroll_live(1),
-                                            65 => tui.scroll_live(-1),
+                                            64 => tui.scroll_live(4),
+                                            65 => tui.scroll_live(-4),
                                             _ => fwd.extend_from_slice(&buf[i..=j]),
                                         }
                                     }
