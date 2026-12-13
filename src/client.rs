@@ -814,8 +814,8 @@ const SESSION_RGB: [(u8, u8, u8); 8] = [
 ];
 
 const HELP_FULL: &str =
-    "↑↓ nav  1–9 jump  ↵ open  a add  g group  r rename  m move  x del  ⌃q quit";
-const HELP_SHORT: &str = "↑↓  1–9  ↵  a  g  r  m  x  ⌃q";
+    "↑↓ nav  1–9 jump  G goto  ↵ open  a add  g group  r rename  m move  x del  ⌃q quit";
+const HELP_SHORT: &str = "↑↓  1–9  G  ↵  a  g  r  m  x  ⌃q";
 
 #[derive(Default, Serialize, Deserialize)]
 struct UiState {
@@ -939,6 +939,7 @@ struct Tui {
     rename_fresh: bool,
     live: Option<Live>,
     focus: bool,
+    goto: Option<String>,
 }
 
 struct Live {
@@ -971,6 +972,7 @@ impl Tui {
             rename_fresh: false,
             live: None,
             focus: false,
+            goto: None,
         };
         if tui.sync_tree() {
             tui.save();
@@ -1016,6 +1018,11 @@ impl Tui {
             return;
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    fn jump_to(&mut self, n: usize) {
+        let len = self.flat().len();
+        self.selected = n.saturating_sub(1).min(len.saturating_sub(1));
     }
 
     fn save(&self) {
@@ -1145,6 +1152,33 @@ impl Tui {
             return Ok(Flow::Continue);
         }
 
+        if self.goto.is_some() {
+            match key.code {
+                KeyCode::Esc => self.goto = None,
+                KeyCode::Enter => {
+                    if let Some(digits) = self.goto.take() {
+                        if let Ok(n) = digits.parse::<usize>() {
+                            self.jump_to(n);
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(buffer) = self.goto.as_mut() {
+                        buffer.pop();
+                    }
+                }
+                KeyCode::Char(ch @ '0'..='9') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(buffer) = self.goto.as_mut() {
+                        if buffer.len() < 4 {
+                            buffer.push(ch);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Ok(Flow::Continue);
+        }
+
         match key.code {
             KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok(Flow::Quit)
@@ -1159,6 +1193,7 @@ impl Tui {
                 let len = self.flat().len();
                 self.selected = index.min(len.saturating_sub(1));
             }
+            KeyCode::Char('G') => self.goto = Some(String::new()),
             KeyCode::Enter => {
                 let Some(entry) = self.focused() else {
                     return Ok(Flow::Continue);
@@ -1756,19 +1791,25 @@ impl Tui {
         cx += 6 + 2;
 
         let room = width.saturating_sub(cx + right_w + 1);
-        let hint = if self.focus {
-            "esc / ctrl-] back to list"
-        } else if self.move_mode {
-            "↑↓ reorder  esc done"
-        } else if self.rename.is_some() {
-            "↵ apply  esc cancel"
-        } else if !self.status.is_empty() {
-            self.status.as_str()
-        } else if HELP_FULL.chars().count() <= room {
-            HELP_FULL
-        } else {
-            HELP_SHORT
-        };
+        let goto_text = self
+            .goto
+            .as_deref()
+            .map(|digits| format!("goto {digits} ↵  esc cancel"));
+        let hint: &str = goto_text.as_deref().unwrap_or_else(|| {
+            if self.focus {
+                "esc / ctrl-] back to list"
+            } else if self.move_mode {
+                "↑↓ reorder  esc done"
+            } else if self.rename.is_some() {
+                "↵ apply  esc cancel"
+            } else if !self.status.is_empty() {
+                self.status.as_str()
+            } else if HELP_FULL.chars().count() <= room {
+                HELP_FULL
+            } else {
+                HELP_SHORT
+            }
+        });
         let hint = clip(hint, room);
         draw_bar_hints(out, cx as u16, y, room, &hint)?;
 
